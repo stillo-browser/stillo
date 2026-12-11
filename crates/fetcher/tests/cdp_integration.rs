@@ -49,11 +49,53 @@ document.addEventListener('DOMContentLoaded', function() {
 </body>
 </html>"#;
 
+/// サブリソース（画像）の読み込み完了を JS で本文に書き込むページ。
+/// Fetch 傍受（requestPaused → continueRequest）が機能していなければ img は失敗し、
+/// "subresource loaded" は現れない。
+const SUBRESOURCE_BODY: &str = r#"<!DOCTYPE html>
+<html><head><title>Subresource Test</title></head>
+<body>
+<div id="app">Loading...</div>
+<img id="img" src="/pixel.png" alt="">
+<script>
+const img = document.getElementById('img');
+img.addEventListener('load', () => {
+  document.getElementById('app').textContent = 'subresource loaded';
+});
+img.addEventListener('error', () => {
+  document.getElementById('app').textContent = 'subresource failed';
+});
+</script>
+</body></html>"#;
+
+/// 上限（10MiB）を超える DOM を JS で組み立てるページ。本文サイズの打ち切りを検証する。
+const HUGE_BODY: &str = r#"<!DOCTYPE html>
+<html><head><title>Huge</title></head>
+<body>
+<script>
+document.addEventListener('DOMContentLoaded', () => {
+  const d = document.createElement('div');
+  d.textContent = 'x'.repeat(11 * 1024 * 1024);
+  document.body.appendChild(d);
+});
+</script>
+</body></html>"#;
+
+/// 1x1 の PNG（透明）
+const PIXEL_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+    0x42, 0x60, 0x82,
+];
+
 /// テスト用 HTTP サーバーを起動し、ポートを返す。
 ///
-/// `/redirect` は `/final` への 302、それ以外は SPA ページを返す。
-/// SPA ページは初期状態で "Loading..." を表示し、DOMContentLoaded 後に
-/// JS で "Hello from JavaScript!" へ書き換える。
+/// `/redirect` は `/final` への 302、`/subresource` は画像を読み込むページ、
+/// `/huge` は 10MiB 超の DOM を作るページ、`/pixel.png` は画像本体。
+/// それ以外は SPA ページを返す。SPA ページは初期状態で "Loading..." を表示し、
+/// DOMContentLoaded 後に JS で "Hello from JavaScript!" へ書き換える。
 async fn start_spa_test_server() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -65,17 +107,34 @@ async fn start_spa_test_server() -> u16 {
                 let mut buf = [0u8; 4096];
                 let n = stream.read(&mut buf).await.unwrap_or(0);
                 let request = String::from_utf8_lossy(&buf[..n]);
-                let resp = if request.starts_with("GET /redirect ") {
+                let resp: Vec<u8> = if request.starts_with("GET /redirect ") {
                     "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        .to_owned()
+                        .as_bytes()
+                        .to_vec()
+                } else if request.starts_with("GET /pixel.png ") {
+                    let mut r = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        PIXEL_PNG.len()
+                    )
+                    .into_bytes();
+                    r.extend_from_slice(PIXEL_PNG);
+                    r
                 } else {
+                    let body = if request.starts_with("GET /subresource ") {
+                        SUBRESOURCE_BODY
+                    } else if request.starts_with("GET /huge ") {
+                        HUGE_BODY
+                    } else {
+                        SPA_BODY
+                    };
                     format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        SPA_BODY.len(),
-                        SPA_BODY
+                        body.len(),
+                        body
                     )
+                    .into_bytes()
                 };
-                stream.write_all(resp.as_bytes()).await.ok();
+                stream.write_all(&resp).await.ok();
             });
         }
     });
@@ -375,4 +434,65 @@ async fn test_cdp_blocks_private_target_when_guarded() {
         ),
         "{allowed:?}"
     );
+}
+
+/// サブリソースの要求を `Fetch` 傍受で継続できること。
+///
+/// 傍受した要求に応答（continueRequest）を返さないと、ブラウザはその要求を保留したままになり
+/// サブリソースが読み込まれない。実際の Chrome で画像の load イベントが発火するところまで確認する。
+#[tokio::test]
+async fn test_cdp_interception_continues_subresource_requests() {
+    let Some(binary) = find_chrome_binary() else {
+        eprintln!("Chrome/Chromiumバイナリが見つかりません。このテストをスキップします。");
+        return;
+    };
+
+    let port = free_port().await;
+    let user_data_dir = unique_user_data_dir("subresource");
+    let _chrome = start_headless_chrome(port, &user_data_dir, binary).await;
+
+    let server_port = start_spa_test_server().await;
+    let url = format!("http://127.0.0.1:{server_port}/subresource")
+        .parse()
+        .unwrap();
+
+    let result = stillo_fetcher::spa::cdp::fetch_via_cdp(port, &url, DerivedGuard::Allow).await;
+    let _ = std::fs::remove_dir_all(&user_data_dir);
+
+    let raw = result.expect("fetch_via_cdp が失敗しました");
+    let html = String::from_utf8_lossy(&raw.bytes);
+    assert!(
+        html.contains("subresource loaded"),
+        "傍受したサブリソース要求を継続できていません。HTML:\n{}",
+        &html[..html.len().min(500)]
+    );
+}
+
+/// 上限（10MiB）を超える HTML は `BodyTooLarge` として打ち切る。
+/// CDP だけ上限がなく、巨大 DOM をそのままメモリに載せる回帰を防ぐ。
+#[tokio::test]
+async fn test_cdp_rejects_body_over_limit() {
+    let Some(binary) = find_chrome_binary() else {
+        eprintln!("Chrome/Chromiumバイナリが見つかりません。このテストをスキップします。");
+        return;
+    };
+
+    let port = free_port().await;
+    let user_data_dir = unique_user_data_dir("huge");
+    let _chrome = start_headless_chrome(port, &user_data_dir, binary).await;
+
+    let server_port = start_spa_test_server().await;
+    let url = format!("http://127.0.0.1:{server_port}/huge")
+        .parse()
+        .unwrap();
+
+    let result = stillo_fetcher::spa::cdp::fetch_via_cdp(port, &url, DerivedGuard::Allow).await;
+    let _ = std::fs::remove_dir_all(&user_data_dir);
+
+    match result {
+        Err(stillo_core::document::FetchError::BodyTooLarge { limit }) => {
+            assert_eq!(limit, stillo_fetcher::DEFAULT_MAX_BODY_BYTES);
+        }
+        other => panic!("expected BodyTooLarge, got {other:?}"),
+    }
 }

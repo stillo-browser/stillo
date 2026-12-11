@@ -86,7 +86,7 @@ impl SpaDelegationChain {
         self
     }
 
-    /// ローカルで動く委譲先（CDP）で内部ネットワーク宛ての取得を禁じるかを設定する。
+    /// ローカルで動く委譲先（CDP・Playwright デーモン）で内部ネットワーク宛ての取得を禁じるかを設定する。
     pub fn with_private_guard(mut self, guard: crate::http::DerivedGuard) -> Self {
         self.private_guard = guard;
         self
@@ -158,7 +158,7 @@ impl SpaDelegationChain {
                 cdp::fetch_via_cdp(*port, url, self.private_guard).await
             }
             DelegationTarget::PlaywrightDaemon { socket_path } => {
-                playwright::fetch_via_playwright(socket_path, url).await
+                playwright::fetch_via_playwright(socket_path, url, self.private_guard).await
             }
             DelegationTarget::JinaReader { api_key } => {
                 jina::fetch_via_jina(&self.http, api_key.as_deref(), url).await

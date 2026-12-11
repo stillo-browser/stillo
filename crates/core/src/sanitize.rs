@@ -25,7 +25,18 @@ pub fn sanitize_for_tui(s: &str) -> String {
 }
 
 fn is_unsafe_control(c: char) -> bool {
-    c.is_control() && c != '\n' && c != '\t'
+    // Bidi / zero-width formatting can spoof terminal rendering (Trojan Source style),
+    // so treat them like control characters even though they are not Cc.
+    (c.is_control() && c != '\n' && c != '\t')
+        || matches!(
+            c,
+            '\u{200b}'..='\u{200d}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+        )
 }
 
 /// リンクとして扱ってよい URL か（http / https / mailto のみ許可）。
@@ -47,7 +58,12 @@ impl BrowsePage {
         sanitize_document(&mut self.doc);
         for link in &mut self.links {
             link.text = sanitize_for_tui(&link.text);
+            if let Some(rel) = &mut link.rel {
+                *rel = sanitize_for_tui(rel);
+            }
         }
+        // Non-navigable hrefs (javascript:, data:, ...) must not reach LLM/browser link opening.
+        self.links.retain(|l| is_navigable_url(&l.href));
         self.markdown = strip_control_chars(&self.markdown);
         self
     }
@@ -72,7 +88,7 @@ fn sanitize_document(doc: &mut Document) {
 }
 
 fn sanitize_inlines(inlines: &mut [Inline]) {
-    for inline in inlines {
+    for inline in inlines.iter_mut() {
         match inline {
             Inline::Text(s)
             | Inline::Bold(s)
@@ -84,6 +100,16 @@ fn sanitize_inlines(inlines: &mut [Inline]) {
                 *href = sanitize_for_tui(href);
             }
             Inline::SoftBreak => {}
+        }
+    }
+    // Non-navigable Link href becomes plain Text (keep the text).
+    for inline in inlines.iter_mut() {
+        if let Inline::Link { text, href } = inline {
+            if let Ok(u) = url::Url::parse(href) {
+                if !is_navigable_url(&u) {
+                    *inline = Inline::Text(std::mem::take(text));
+                }
+            }
         }
     }
 }
@@ -108,7 +134,9 @@ mod tests {
 
     #[test]
     fn keeps_non_control_unicode() {
-        let s = "日本語 emoji 😀 \u{200b}zwsp";
+        // U+00A0 (NBSP) is not a control/format char and must be preserved.
+        // (ZWSP U+200B is now stripped as zero-width formatting.)
+        let s = "日本語 emoji 😀 \u{a0}nbsp";
         assert_eq!(strip_control_chars(s), s);
     }
 

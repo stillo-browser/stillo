@@ -15,7 +15,7 @@ use thiserror::Error;
 use url::Url;
 
 use stillo_core::search::{
-    detect_blocked_page, parse_brave_results, parse_ddg_results, parse_searxng_results,
+    detect_blocked_page, parse_brave_results, parse_ddg_results_checked, parse_searxng_results,
     render_results_markdown, searxng_unresponsive_engines, SearchResult,
 };
 
@@ -23,11 +23,26 @@ use crate::{HttpConfig, HttpFetcher};
 
 const DDG_HTML_ENDPOINT: &str = "https://html.duckduckgo.com/html/";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum SearchBackend {
     DuckDuckGo,
     Searxng { base_url: Url },
     Brave { api_key: String },
+}
+
+// Brave の API キーは Debug 出力で漏らさない。`DelegationTarget`（core）と同方針で伏せる
+impl std::fmt::Debug for SearchBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const REDACTED: &str = "<redacted>";
+        match self {
+            Self::DuckDuckGo => f.debug_struct("DuckDuckGo").finish(),
+            Self::Searxng { base_url } => f
+                .debug_struct("Searxng")
+                .field("base_url", &base_url.as_str())
+                .finish(),
+            Self::Brave { .. } => f.debug_struct("Brave").field("api_key", &REDACTED).finish(),
+        }
+    }
 }
 
 impl SearchBackend {
@@ -139,6 +154,15 @@ pub async fn web_search_with_timeout(
     }
 }
 
+/// 1 回の検索で返す結果の上限。バックエンドが数千件を返しても、MCP 経由で
+/// クライアントのコンテキストを占有しないよう打ち切る
+pub const MAX_SEARCH_RESULTS: usize = 100;
+
+fn cap_results(mut results: Vec<SearchResult>) -> Vec<SearchResult> {
+    results.truncate(MAX_SEARCH_RESULTS);
+    results
+}
+
 async fn web_search_inner(query: &str) -> Result<Vec<SearchResult>, SearchError> {
     let backends = SearchBackend::from_env();
     let config = HttpConfig {
@@ -159,7 +183,7 @@ async fn web_search_inner(query: &str) -> Result<Vec<SearchResult>, SearchError>
                         failures
                     );
                 }
-                return Ok(results);
+                return Ok(cap_results(results));
             }
             Err(e) => {
                 tracing::debug!("search backend {} failed: {}", backend.name(), e);
@@ -204,14 +228,10 @@ async fn search_with(
                     raw.status
                 )));
             }
-            let results = parse_ddg_results(&html);
-            // 非ブロックだが結果0件 + anomaly の残骸がある場合はブロック扱いにする
-            if results.is_empty() && html.contains("anomaly") {
-                return Err(SearchError::Http(
-                    "blocked (empty results with anomaly markers)".into(),
-                ));
-            }
-            Ok(results)
+            // 結果ブロックがあるのに 1 件も取り出せない場合は、マークアップ変更かブロックページの
+            // 可能性が高い。「0 件」と誤認せず Err にして次のバックエンドへフォールバックさせる
+            parse_ddg_results_checked(&html)
+                .map_err(|e| SearchError::Http(format!("unrecognized DuckDuckGo markup: {}", e)))
         }
         SearchBackend::Searxng { base_url } => {
             let mut url = base_url

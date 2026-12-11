@@ -128,6 +128,15 @@ enum BrowserMode {
     Help,
 }
 
+/// 履歴に保持するページ数の上限。BrowsePage は本文・Markdown・AST を丸ごと持つため、
+/// 無制限に積むと長い閲覧セッションでメモリを食い尽くす。超過分は古いものから捨てる
+const HISTORY_LIMIT: usize = 100;
+
+/// `poll_cancel` の 1 回の呼び出しで処理するイベント数の上限。
+/// キーリピートやマウス移動でイベントが絶え間なく届いても、フェッチの Future を poll するために
+/// 必ず呼び出し側へ戻る
+const CANCEL_POLL_EVENT_BUDGET: usize = 100;
+
 pub struct TuiBrowser {
     page: BrowsePage,
     view: ContentView,
@@ -176,7 +185,7 @@ impl TuiBrowser {
         let page = page.sanitize_for_terminal();
         let anchor = self.view.anchor();
         let old_page = std::mem::replace(&mut self.page, page);
-        self.history.push((old_page, anchor));
+        push_history(&mut self.history, (old_page, anchor));
         self.forward_history.clear();
         self.view = ContentView::new(&self.page.doc, &self.page.links, self.view.width());
         self.reset_page_state();
@@ -236,8 +245,13 @@ impl TuiBrowser {
 
     /// 読み込み中に届いた入力を待たずに処理し、キャンセル（Esc / Ctrl-C）が押されたら true を返す。
     /// フェッチの Future と交互に呼ぶ想定のため、入力がなければ即座に返る。
+    ///
+    /// 1 回の呼び出しで処理するイベント数に上限を置く。キーリピートやマウス移動でイベントが
+    /// 絶え間なく届くと、ここが戻らずフェッチの Future が poll されず読み込みが止まるため。
     pub fn poll_cancel(&mut self, session: &mut TuiSession) -> Result<bool> {
-        while event::poll(Duration::ZERO)? {
+        let mut budget = CANCEL_POLL_EVENT_BUDGET;
+        while budget > 0 && event::poll(Duration::ZERO)? {
+            budget -= 1;
             let ev = event::read()?;
             if is_cancel_event(&ev) {
                 self.loading = None;
@@ -261,6 +275,9 @@ impl TuiBrowser {
 
     /// 折り返し幅が変わっていれば再レイアウトし、行番号ベースの検索マッチを再計算する。
     fn ensure_width(&mut self, width: usize) {
+        // ペインが潰れて幅 0 になっても、レイアウトは最低 1 桁で行う（ContentView 側も 1 に丸める）。
+        // 丸める前に比較すると、0 列のたびに毎フレーム全再レイアウトしてしまう
+        let width = width.max(1);
         if width == self.view.width() {
             return;
         }
@@ -389,7 +406,7 @@ impl TuiBrowser {
                 if let Some((prev_page, prev_anchor)) = self.history.pop() {
                     let anchor = self.view.anchor();
                     let cur = std::mem::replace(&mut self.page, prev_page);
-                    self.forward_history.push((cur, anchor));
+                    push_history(&mut self.forward_history, (cur, anchor));
                     self.show_history_page(prev_anchor);
                 }
             }
@@ -399,7 +416,7 @@ impl TuiBrowser {
                 if let Some((next_page, next_anchor)) = self.forward_history.pop() {
                     let anchor = self.view.anchor();
                     let cur = std::mem::replace(&mut self.page, next_page);
-                    self.history.push((cur, anchor));
+                    push_history(&mut self.history, (cur, anchor));
                     self.show_history_page(next_anchor);
                 }
             }
@@ -525,13 +542,19 @@ impl TuiBrowser {
                 (!query.is_empty()).then(|| TuiResult::WebSearch(query.to_owned()))
             }
             BrowserMode::UrlInput(input) => {
-                if let Ok(url) = input.parse::<Url>() {
-                    return Some(TuiResult::Navigate(url));
+                let trimmed = input.trim();
+                if trimmed.is_empty() {
+                    return None;
                 }
-                // httpスキームを補完して再試行
-                format!("https://{}", input)
-                    .parse::<Url>()
-                    .ok()
+                // http(s) 以外（file: や data: 等）は fetcher が扱えず、TUI に生 HTML を流す
+                // 経路にもなるため受け付けない。スキームなしは https を補完する
+                let navigable = |s: &str| {
+                    s.parse::<Url>()
+                        .ok()
+                        .filter(|u| matches!(u.scheme(), "http" | "https"))
+                };
+                navigable(trimmed)
+                    .or_else(|| navigable(&format!("https://{}", trimmed)))
                     .map(TuiResult::Navigate)
             }
             BrowserMode::Normal | BrowserMode::Help => None,
@@ -646,6 +669,14 @@ impl TuiBrowser {
 /// 通知やエラーをヒントバー 1 行に収まる形にする（制御文字除去・改行の置換）
 fn single_line(message: impl std::fmt::Display) -> String {
     stillo_core::sanitize_for_tui(&message.to_string()).replace('\n', " ")
+}
+
+/// 履歴へ 1 ページ積む。上限を超えたら最も古いものから捨てる
+fn push_history(history: &mut Vec<(BrowsePage, ScrollAnchor)>, entry: (BrowsePage, ScrollAnchor)) {
+    if history.len() >= HISTORY_LIMIT {
+        history.remove(0);
+    }
+    history.push(entry);
 }
 
 fn is_ctrl_c(code: KeyCode, modifiers: KeyModifiers) -> bool {
@@ -1002,6 +1033,29 @@ mod tests {
         browser.load_page(page_with("next"));
         browser.draw(&mut terminal).unwrap();
         assert!(!buffer_rows(&terminal)[5].contains("Loading"));
+    }
+
+    /// 履歴は上限で古いものから捨てられ、無限に増えないこと（BrowsePage は本文を丸ごと保持する）
+    #[test]
+    fn history_is_capped() {
+        let mut browser = TuiBrowser::new(page_with("first"));
+        for i in 0..(HISTORY_LIMIT + 20) {
+            browser.load_page(page_with(&format!("page {i}")));
+        }
+        assert_eq!(browser.history.len(), HISTORY_LIMIT);
+        // 最も古いものから捨てられるので、直近の遷移元が末尾に残る
+        let last_url = &browser.history.last().unwrap().0.url;
+        assert_eq!(last_url.as_str(), "https://example.com/");
+
+        // 戻る／進むを繰り返しても forward_history 側も上限を超えない
+        for _ in 0..(HISTORY_LIMIT * 2) {
+            let _ = browser.handle_event(
+                key(KeyCode::Left, KeyModifiers::NONE, KeyEventKind::Press),
+                10,
+            );
+        }
+        assert!(browser.forward_history.len() <= HISTORY_LIMIT);
+        assert!(browser.history.len() <= HISTORY_LIMIT);
     }
 
     /// 復元処理は 1 回だけ実行され、alternate screen の解除を必ず出力すること

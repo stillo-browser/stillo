@@ -2,11 +2,21 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::Arc;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tokio::task::{AbortHandle, JoinError, JoinSet};
 
 use crate::tools;
+
+/// 同時に実行するリクエストの上限。
+/// クライアントが大量の `tools/call` を流し込むと、1 件あたり最大 10MiB の取得結果と LLM 呼び出しが
+/// 並行して走り、メモリ・ファイルディスクリプタ・上流 API のレート制限を圧迫するため制限する。
+/// 超過分はタスクとして待機し、ワーカースレッドは消費しない
+const MAX_CONCURRENT_REQUESTS: usize = 8;
+
+/// 応答キューの長さ。writer が詰まったときに読み取り側へバックプレッシャーをかける
+const RESPONSE_QUEUE_LEN: usize = 64;
 
 #[derive(Clone, Copy)]
 pub struct McpServer;
@@ -90,6 +100,7 @@ impl McpServer {
                                 "max_chars": {
                                     "type": "integer",
                                     "minimum": 1,
+                                    "maximum": tools::fetch_url::MAX_MAX_CHARS,
                                     "default": tools::fetch_url::DEFAULT_MAX_CHARS,
                                     "description": "Maximum number of characters to return (for format=json, applies to body_text)"
                                 },
@@ -97,7 +108,7 @@ impl McpServer {
                                     "type": "integer",
                                     "minimum": 0,
                                     "default": 0,
-                                    "description": "Character offset to start from; use the next offset reported in a truncated response"
+                                    "description": "Character offset to start from; use the next offset reported in a truncated response. Each call fetches the page again, so offsets are not guaranteed to line up for pages that change between calls"
                                 }
                             },
                             "required": ["url"]
@@ -119,6 +130,7 @@ impl McpServer {
                                 "limit": {
                                     "type": "integer",
                                     "minimum": 1,
+                                    "maximum": tools::read_links::MAX_LIMIT,
                                     "default": tools::read_links::DEFAULT_LIMIT,
                                     "description": "Maximum number of links to return"
                                 },
@@ -126,7 +138,7 @@ impl McpServer {
                                     "type": "integer",
                                     "minimum": 0,
                                     "default": 0,
-                                    "description": "Index of the first link to return; use next_offset from a truncated response"
+                                    "description": "Index of the first link to return; use next_offset from a truncated response. Each call fetches the page again, so offsets are not guaranteed to line up for pages that change between calls"
                                 }
                             },
                             "required": ["url"]
@@ -153,7 +165,10 @@ impl McpServer {
                     },
                     {
                         "name": "search_web",
-                        "description": "Search the web through the configured backend chain (SearXNG when SEARXNG_URL is set, then Brave when BRAVE_API_KEY is set, then DuckDuckGo as the last resort) and return results with title, URL, and snippet. Use format='links' for structured JSON suitable for follow-up fetch_url calls. If every backend is blocked, the call fails with the reason and the env vars that would add a better backend.",
+                        "description": format!(
+                            "Search the web through the configured backend chain (SearXNG when SEARXNG_URL is set, then Brave when BRAVE_API_KEY is set, then DuckDuckGo as the last resort) and return results with title, URL, and snippet. Use format='links' for structured JSON suitable for follow-up fetch_url calls. At most {} results are returned. If every backend is blocked, the call fails with the reason and the env vars that would add a better backend.",
+                            tools::search::MAX_RESULTS
+                        ),
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -227,10 +242,11 @@ where
     H: Fn(Value) -> Fut,
     Fut: Future<Output = Option<Value>> + Send + 'static,
 {
-    let (tx, rx) = mpsc::unbounded_channel::<Value>();
+    let (tx, rx) = mpsc::channel::<Value>(RESPONSE_QUEUE_LEN);
     let writer_task = tokio::spawn(write_loop(writer, rx));
     let mut tasks: JoinSet<()> = JoinSet::new();
     let mut in_flight = InFlight::default();
+    let concurrency = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
     // read_line は select! で中断されると読みかけのデータを失う。Lines::next_line は cancel safe
     let mut lines = reader.lines();
 
@@ -238,13 +254,13 @@ where
         tokio::select! {
             // 完了タスクを読み取りと並行して回収し、panic したリクエストにも応答を返す
             Some(res) = tasks.join_next_with_id(), if !tasks.is_empty() => {
-                in_flight.reap(res, &tx);
+                in_flight.reap(res, &tx).await;
             }
             line = lines.next_line() => {
                 let Some(line) = line? else {
                     break; // EOF
                 };
-                dispatch(&line, &handler, &tx, &mut tasks, &mut in_flight);
+                dispatch(&line, &handler, &tx, &concurrency, &mut tasks, &mut in_flight).await;
             }
         }
         // writer が書き込みに失敗して終了した場合、以降の応答は届かないので読み取りを打ち切る
@@ -255,17 +271,18 @@ where
     }
 
     while let Some(res) = tasks.join_next_with_id().await {
-        in_flight.reap(res, &tx);
+        in_flight.reap(res, &tx).await;
     }
     drop(tx);
     writer_task.await?
 }
 
 /// 1 行を解釈し、リクエストならタスクを spawn、キャンセル通知なら該当タスクを abort する
-fn dispatch<H, Fut>(
+async fn dispatch<H, Fut>(
     line: &str,
     handler: &H,
-    tx: &mpsc::UnboundedSender<Value>,
+    tx: &mpsc::Sender<Value>,
+    concurrency: &Arc<Semaphore>,
     tasks: &mut JoinSet<()>,
     in_flight: &mut InFlight,
 ) where
@@ -280,10 +297,25 @@ fn dispatch<H, Fut>(
         Ok(req) => req,
         Err(e) => {
             tracing::warn!("failed to parse JSON-RPC request: {}", e);
-            let _ = tx.send(error_response(Value::Null, -32700, "Parse error"));
+            let _ = tx
+                .send(error_response(Value::Null, -32700, "Parse error"))
+                .await;
             return;
         }
     };
+
+    // JSON-RPC 2.0 のリクエストはオブジェクトでなければならない。
+    // 配列（バッチ）やスカラーを黙って捨てると、クライアントは応答を待ち続ける
+    if !req.is_object() {
+        let _ = tx
+            .send(error_response(
+                Value::Null,
+                -32600,
+                "Invalid Request: expected a JSON object",
+            ))
+            .await;
+        return;
+    }
 
     if req["method"] == "notifications/cancelled" {
         in_flight.cancel(&req["params"]["requestId"]);
@@ -294,15 +326,31 @@ fn dispatch<H, Fut>(
         return;
     };
     if req.get("method").is_none() {
+        // method も result/error も持たない id 付きのオブジェクトは不正なリクエスト。
+        // 応答しないとクライアントが待ち続けるため、明示的にエラーを返す
+        if req.get("result").is_none() && req.get("error").is_none() {
+            let _ = tx
+                .send(error_response(
+                    id,
+                    -32600,
+                    "Invalid Request: missing method",
+                ))
+                .await;
+        }
         return;
     }
 
     let fut = handler(req);
     let tx = tx.clone();
+    let concurrency = concurrency.clone();
     let handle = tasks.spawn(async move {
+        // 同時実行の枠を取るまで待つ。枠は応答を送り終えるまで保持する
+        let Ok(_permit) = concurrency.acquire_owned().await else {
+            return;
+        };
         if let Some(resp) = fut.await {
             // 受信側が閉じているのは writer が失敗した場合のみで、その時点で応答は届けられない
-            let _ = tx.send(resp);
+            let _ = tx.send(resp).await;
         }
     });
     in_flight.insert(id, handle);
@@ -334,10 +382,10 @@ impl InFlight {
         }
     }
 
-    fn reap(
+    async fn reap(
         &mut self,
         res: Result<(tokio::task::Id, ()), JoinError>,
-        tx: &mpsc::UnboundedSender<Value>,
+        tx: &mpsc::Sender<Value>,
     ) {
         let (task_id, panicked) = match &res {
             Ok((task_id, ())) => (*task_id, false),
@@ -354,14 +402,14 @@ impl InFlight {
         if panicked {
             tracing::error!("request {} panicked", id);
             // 応答がないとクライアントは永久に待ち続けるため、内部エラーとして返す
-            let _ = tx.send(error_response(id, -32603, "Internal error"));
+            let _ = tx.send(error_response(id, -32603, "Internal error")).await;
         }
     }
 }
 
 /// レスポンスを 1 行ずつ書き出す唯一の writer。
 /// MCP クライアントは応答を行単位で待つため、バッファに溜めずに都度 flush する
-async fn write_loop<W>(mut writer: W, mut rx: mpsc::UnboundedReceiver<Value>) -> Result<()>
+async fn write_loop<W>(mut writer: W, mut rx: mpsc::Receiver<Value>) -> Result<()>
 where
     W: AsyncWrite + Unpin,
 {
@@ -606,5 +654,135 @@ mod tests {
         assert!(parse_err["id"].is_null());
         assert_eq!(h.recv().await.unwrap()["id"], 5);
         let _ = h.close().await;
+    }
+
+    /// JSON-RPC のリクエストはオブジェクトでなければならない。配列（バッチ）やスカラーを
+    /// 黙って捨てると応答を待ち続けるクライアントが生まれるため -32600 を返す
+    #[tokio::test]
+    async fn non_object_request_is_invalid_request() {
+        let mut h = Harness::start(Arc::new(Notify::new()));
+        for raw in [
+            "42",
+            "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]",
+            "\"ping\"",
+        ] {
+            h.input.write_all(raw.as_bytes()).await.unwrap();
+            h.input.write_all(b"\n").await.unwrap();
+        }
+        for _ in 0..3 {
+            let resp = h.recv().await.unwrap();
+            assert_eq!(resp["error"]["code"], -32600, "{resp}");
+            assert!(resp["id"].is_null(), "{resp}");
+        }
+        let _ = h.close().await;
+    }
+
+    /// id はあるが method も result/error も無いものは不正なリクエスト
+    #[tokio::test]
+    async fn id_without_method_is_invalid_request() {
+        let mut h = Harness::start(Arc::new(Notify::new()));
+        h.send(json!({"jsonrpc": "2.0", "id": 9})).await;
+        let resp = h.recv().await.unwrap();
+        assert_eq!(resp["error"]["code"], -32600);
+        assert_eq!(resp["id"], 9);
+        let _ = h.close().await;
+    }
+
+    /// クライアントからの response には応答しない（後続の ping が最初の応答になる）
+    #[tokio::test]
+    async fn client_response_is_not_answered() {
+        let mut h = Harness::start(Arc::new(Notify::new()));
+        h.send(json!({"jsonrpc": "2.0", "id": 9, "result": {}}))
+            .await;
+        h.send(req(10, "ping")).await;
+        assert_eq!(h.recv().await.unwrap()["id"], 10);
+        let _ = h.close().await;
+    }
+
+    /// 同時実行数が上限を超えないこと。超過分は待機し、枠が空いた順に実行される
+    #[tokio::test]
+    async fn concurrency_is_bounded() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+
+        let handler = {
+            let (active, max_active, started, release) = (
+                active.clone(),
+                max_active.clone(),
+                started.clone(),
+                release.clone(),
+            );
+            move |req: Value| {
+                let (active, max_active, started, release) = (
+                    active.clone(),
+                    max_active.clone(),
+                    started.clone(),
+                    release.clone(),
+                );
+                async move {
+                    let id = req.get("id").cloned()?;
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(now, Ordering::SeqCst);
+                    started.fetch_add(1, Ordering::SeqCst);
+                    // テストが枠を数え終えるまで、実行中のタスクを保留する
+                    let _permit = release.acquire().await.ok()?;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Some(ok_response(id, json!("done")))
+                }
+            }
+        };
+
+        let (mut input, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, output) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(serve(BufReader::new(server_in), server_out, handler));
+        let mut output = BufReader::new(output).lines();
+
+        const REQUESTS: usize = 20;
+        for id in 0..REQUESTS {
+            let mut line = req(id as i64, "slow").to_string();
+            line.push('\n');
+            input.write_all(line.as_bytes()).await.unwrap();
+        }
+        // 上限まで起動し、それ以上は起動しないことを確認する
+        for _ in 0..200 {
+            if started.load(Ordering::SeqCst) >= MAX_CONCURRENT_REQUESTS {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            MAX_CONCURRENT_REQUESTS,
+            "同時実行の上限まで起動していない"
+        );
+        assert_eq!(max_active.load(Ordering::SeqCst), MAX_CONCURRENT_REQUESTS);
+
+        // 保留中のタスクを解放し、残りも含めて全件応答する
+        release.add_permits(REQUESTS);
+        for _ in 0..REQUESTS {
+            let resp = tokio::time::timeout(Duration::from_secs(5), output.next_line())
+                .await
+                .expect("timed out")
+                .unwrap()
+                .expect("response");
+            let v: Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["result"], "done");
+        }
+        assert!(
+            max_active.load(Ordering::SeqCst) <= MAX_CONCURRENT_REQUESTS,
+            "上限を超えて並行実行された: {}",
+            max_active.load(Ordering::SeqCst)
+        );
+
+        drop(input);
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server did not finish")
+            .unwrap()
+            .unwrap();
     }
 }

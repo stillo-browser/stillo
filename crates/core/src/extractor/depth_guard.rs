@@ -143,11 +143,38 @@ impl TreeSink for DepthTrackingSink {
     }
 
     fn remove_from_parent(&mut self, target: &Handle) {
+        // 外れた部分木の深さは以後の基準にならない。残すと、アドレスが再利用された別ノードや
+        // 再挿入された子孫が古い深さを引き継ぎ、ガードが過小評価になる
+        self.depths.remove(&Rc::as_ptr(target));
         self.inner.remove_from_parent(target)
     }
 
     fn reparent_children(&mut self, node: &Handle, new_parent: &Handle) {
-        self.inner.reparent_children(node, new_parent)
+        self.inner.reparent_children(node, new_parent);
+
+        // 子孫は新しい親の下へ移動する。記録済みの深さを差分だけずらす。
+        // 差分を取らずにいると、深く移動した部分木が浅いまま扱われて早期打ち切りが遅れる
+        let old_depth = self.depth_of(node) + 1;
+        let new_depth = self.depth_of(new_parent) + 1;
+        let Some(delta) = new_depth.checked_sub(old_depth) else {
+            return;
+        };
+        if delta == 0 {
+            return;
+        }
+        // 明示スタックで走査する（深い DOM でも再帰でスタックを消費しない）
+        let mut stack: Vec<Handle> = node.children.borrow().iter().cloned().collect();
+        while let Some(child) = stack.pop() {
+            let ptr = Rc::as_ptr(&child);
+            if let Some(depth) = self.depths.get_mut(&ptr) {
+                *depth += delta;
+                let updated = *depth;
+                if updated > self.max_depth.get() {
+                    self.max_depth.set(updated);
+                }
+            }
+            stack.extend(child.children.borrow().iter().cloned());
+        }
     }
 
     fn is_mathml_annotation_xml_integration_point(&self, handle: &Handle) -> bool {

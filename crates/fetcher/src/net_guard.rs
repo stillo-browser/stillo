@@ -139,6 +139,11 @@ pub async fn check_target(url: &Url, deny_private: bool) -> Result<(), String> {
         // 解決できないホストは取得できない。判定不能を「許可」と読ませないため失敗にする
         Err(e) => return Err(format!("failed to resolve {}: {}", host, e)),
     };
+    // 空の解決結果を許可とみなすと、検査時と接続時で挙動が食い違う抜け道になるため
+    // fail-closed に倒す（`all_public` と同じ扱い）
+    if addrs.is_empty() {
+        return Err(format!("failed to resolve {}: empty address list", host));
+    }
     if let Some(bad) = addrs.iter().find(|a| is_blocked_ip(a.ip())) {
         return Err(format!(
             "{} resolves to private network address {}",
@@ -170,6 +175,13 @@ impl Resolve for GuardedResolver {
             // ポートは reqwest 側で URL のものに差し替えられるため 0 でよい
             let addrs: Vec<SocketAddr> =
                 tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            // 空の解決結果を許可すると接続先の無いまま素通りさせてしまうため fail-closed
+            if addrs.is_empty() {
+                return Err(
+                    Box::new(BlockedTarget(format!("{} resolved to no addresses", host)))
+                        as Box<dyn std::error::Error + Send + Sync>,
+                );
+            }
             if let Some(bad) = addrs.iter().find(|a| is_blocked_ip(a.ip())) {
                 return Err(Box::new(BlockedTarget(format!(
                     "{} resolves to private network address {}",

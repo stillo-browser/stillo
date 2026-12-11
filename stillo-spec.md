@@ -84,8 +84,6 @@ stillo/
 │               ├── fetch_url.rs
 │               ├── read_links.rs
 │               └── extract_structured.rs
-├── config/
-│   └── default.toml            # 設定リファレンス（現時点では実行時に読み込まれない）
 └── CLAUDE.md                   # AI協働ガイド
 ```
 
@@ -345,7 +343,6 @@ pub struct ContentExtractor {
 
 pub struct ExtractorConfig {
     pub min_content_length: usize,       // default: 500
-    pub noise_selectors: Vec<String>,
     pub preserve_links: bool,            // default: true
 }
 
@@ -392,16 +389,7 @@ pub struct MarkdownSerializer {
 }
 
 pub struct MarkdownConfig {
-    pub max_line_width: usize,      // default: 80
     pub include_links: bool,        // default: true
-    pub include_images: bool,       // default: false
-    pub heading_style: HeadingStyle,
-}
-
-#[derive(Debug, Clone)]
-pub enum HeadingStyle {
-    Atx,     // # H1, ## H2 ...（default）
-    Setext,  // H1\n===
 }
 
 impl MarkdownSerializer {
@@ -748,41 +736,12 @@ MCP プロトコルバージョン: `2024-11-05`
 
 ---
 
-## 11. 設定ファイル
+## 11. 設定
 
-`config/default.toml` はデフォルト値のリファレンスとして管理する。現時点では実行時に読み込まれず、各設定値はハードコードされたデフォルトと環境変数で供給される。
-
-```toml
-# config/default.toml（リファレンス）
-
-[http]
-timeout_secs = 30
-user_agent = "stillo/0.1"
-cookie_store = true
-
-[extractor]
-min_content_length = 500
-preserve_links = true
-
-[markdown]
-max_line_width = 80
-include_links = true
-include_images = false
-
-[spa]
-delegation_chain = ["cdp", "playwright", "jina"]
-
-[spa.cdp]
-port = 9222
-
-[spa.playwright]
-socket_path = "/tmp/stillo-playwright.sock"
-
-[llm]
-provider = "anthropic"
-model = "claude-sonnet-4-5"
-max_tokens = 1024
-```
+設定は CLI フラグ（`--timeout`・`--format`・`--max-chars`・`--delegate`・`--allow-private`）と
+環境変数（`SEARXNG_URL`・`BRAVE_API_KEY`・`ANTHROPIC_*`・`OPENAI_*`・`OLLAMA_BASE_URL`・
+`LLAMA_CPP_BASE_URL`・`FIRECRAWL_URL`・`FIRECRAWL_API_KEY`・`JINA_API_KEY`・
+`STILLO_ALLOW_PRIVATE_NETWORK` 等）で供給する。設定ファイルは読み込まない。
 
 ---
 
@@ -820,8 +779,6 @@ stillo/
 ├── CLAUDE.md
 ├── README.md
 ├── stillo-spec.md
-├── config/
-│   └── default.toml
 └── crates/
     ├── cli/
     │   ├── Cargo.toml

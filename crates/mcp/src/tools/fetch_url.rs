@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use serde_json::Value;
 use stillo_core::document::ExtractedContent;
 use stillo_core::{ContentExtractor, ExtractorConfig, MarkdownConfig, MarkdownSerializer};
@@ -8,14 +8,23 @@ use super::paging::{positive_usize_arg, slice_chars, usize_arg};
 /// 1 回の応答で返す本文の既定上限（文字数）。
 /// 一般的な記事は収まり、巨大なページでもクライアント側 LLM のコンテキストを占有しきらない値
 pub const DEFAULT_MAX_CHARS: usize = 50_000;
+/// `max_chars` の上限。相手のコンテキストを溢れさせるような巨大指定をエラーとして弾く
+pub const MAX_MAX_CHARS: usize = 200_000;
 
 pub async fn run(args: &Value) -> Result<String> {
     let url = super::parse_http_url(args)?;
 
     let format = args["format"].as_str().unwrap_or("markdown");
+    // スキーマと実コードの言い回し差異を避けるため、この集合を正とする
+    if !matches!(format, "markdown" | "text" | "plain" | "json") {
+        return Err(anyhow!(
+            "unsupported 'format' '{}': expected one of markdown, text, json",
+            format
+        ));
+    }
     // フェッチ前に検証し、引数の誤りでネットワークアクセスを無駄にしない
     let offset = usize_arg(args, "offset", 0)?;
-    let max_chars = positive_usize_arg(args, "max_chars", DEFAULT_MAX_CHARS)?;
+    let max_chars = positive_usize_arg(args, "max_chars", DEFAULT_MAX_CHARS, MAX_MAX_CHARS)?;
 
     let fetcher = super::mcp_fetcher();
     let extractor = ContentExtractor::new(ExtractorConfig::default());
@@ -48,13 +57,17 @@ fn render(
                 "next_offset": page.next_offset(),
             }))?)
         }
-        "plain" => Ok(paginate_text(&content.body_text, offset, max_chars)?),
-        _ => {
+        "plain" | "text" => Ok(paginate_text(&content.body_text, offset, max_chars)?),
+        "markdown" => {
             let serializer = MarkdownSerializer::new(MarkdownConfig::default());
             // 取得時刻はこの I/O 境界で注入する（core の serialize は純粋関数で時計を読まない）
             let markdown = serializer.serialize(content, chrono::Utc::now()).content;
             Ok(paginate_text(&markdown, offset, max_chars)?)
         }
+        other => Err(anyhow!(
+            "unsupported 'format' '{}': expected one of markdown, text, json",
+            other
+        )),
     }
 }
 

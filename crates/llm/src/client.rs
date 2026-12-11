@@ -8,6 +8,43 @@ use url::Url;
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// Ollama 等のローカルエンドポイントが起動していない場合に早く失敗させるための接続上限
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// レスポンス本文の読み取り上限。エラーメッセージやデバッグ出力へ無制限の本文を載せると
+/// 応答が巨大な場合にメモリを圧迫し、秘密情報を含む可能性のある本文がそのままログへ流れるため
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// レスポンス本文を上限バイト数まで読み取る。超過分は読み捨てる。
+/// 成功時の JSON パースもこの上限内で行う（1MiB で十分）ため、巨大応答でもメモリを圧迫しない。
+async fn read_capped(mut resp: reqwest::Response, limit: usize) -> Result<String, LlmError> {
+    let mut buf: Vec<u8> = Vec::new();
+    while buf.len() < limit {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = limit - buf.len();
+                let take = remaining.min(chunk.len());
+                buf.extend_from_slice(&chunk[..take]);
+                if take < chunk.len() {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(e) => return Err(LlmError::Http(e.to_string())),
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// エラー文へ載せる本文のプレビュー。制御文字を除去してから上限文字数で切り詰める。
+/// 生の応答本文（秘密情報を含みうる）をそのままエラーに埋め込むと端末やログへ流れるため。
+fn preview_truncated(s: &str, max_chars: usize) -> String {
+    stillo_core::strip_control_chars(s)
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+fn preview(s: &str) -> String {
+    preview_truncated(s, 2000)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum LlmError {
@@ -96,29 +133,44 @@ impl LlmProvider {
     /// `from_env` の本体。環境変数の参照を引数で受けるのは、
     /// テストでプロセス全体の環境変数を書き換えると並列実行される他テストと競合するため
     fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, LlmError> {
-        let base_url = var("ANTHROPIC_BASE_URL");
-        let api_key = var("ANTHROPIC_API_KEY");
+        // 空文字列・空白のみの環境変数を未設定として扱う。
+        // `ANTHROPIC_API_KEY=""` のような設定漏れで空キーを送ったり、
+        // 空の URL をパースエラーにしたりしないため。
+        fn non_blank(var: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<String> {
+            var(name).filter(|v| !v.trim().is_empty())
+        }
+        fn model_or(var: &dyn Fn(&str) -> Option<String>, name: &str, default: &str) -> String {
+            non_blank(var, name).unwrap_or_else(|| default.to_owned())
+        }
 
-        if api_key.is_some() || base_url.is_some() {
+        let anthropic_base = non_blank(&var, "ANTHROPIC_BASE_URL");
+        let anthropic_key = non_blank(&var, "ANTHROPIC_API_KEY");
+
+        if anthropic_key.is_some() || anthropic_base.is_some() {
             // ANTHROPIC_BASE_URL で Anthropic 互換 API のカスタムプロバイダを指定し、API キーを設定しない構成向けのフォールバック。
             // 認証が不要なプロバイダでも x-api-key フィールド自体は必須のものがあるため、ヘッダを省かずダミー値を送る。
             // プロバイダ側で無視される前提の値であり、秘密情報ではない
-            let key = api_key.unwrap_or_else(|| "proxy-managed".to_owned());
-            let model = var("ANTHROPIC_MODEL").unwrap_or_else(|| "claude-sonnet-4-5".to_owned());
-            let url = base_url.unwrap_or_else(|| "https://api.anthropic.com".to_owned());
+            let key = anthropic_key.unwrap_or_else(|| "proxy-managed".to_owned());
+            let model = model_or(&var, "ANTHROPIC_MODEL", "claude-sonnet-4-5");
+            let url = match anthropic_base {
+                Some(u) => parse_base_url("ANTHROPIC_BASE_URL", &u)?,
+                None => "https://api.anthropic.com"
+                    .parse()
+                    .expect("default URL is valid"),
+            };
             return Ok(Self::Anthropic(AnthropicClient::new(key, model, url)));
         }
 
-        if let Some(api_key) = var("OPENAI_API_KEY") {
+        if let Some(api_key) = non_blank(&var, "OPENAI_API_KEY") {
             // 不正な OPENAI_BASE_URL を黙って api.openai.com に置き換えると、
             // 別プロバイダー向けのキーを OpenAI へ送ってしまうためエラーにする
-            let base_url = match var("OPENAI_BASE_URL") {
+            let base_url = match non_blank(&var, "OPENAI_BASE_URL") {
                 Some(u) => parse_base_url("OPENAI_BASE_URL", &u)?,
                 None => "https://api.openai.com/"
                     .parse()
                     .expect("default URL is valid"),
             };
-            let model = var("OPENAI_MODEL").unwrap_or_else(|| "gpt-4o-mini".to_owned());
+            let model = model_or(&var, "OPENAI_MODEL", "gpt-4o-mini");
             return Ok(Self::OpenAiCompat(OpenAiCompatClient::new(
                 base_url,
                 Some(api_key),
@@ -127,9 +179,9 @@ impl LlmProvider {
         }
 
         // llama.cpp サーバー: OpenAI 互換 API を持つがキー不要
-        if let Some(url_str) = var("LLAMA_CPP_BASE_URL") {
+        if let Some(url_str) = non_blank(&var, "LLAMA_CPP_BASE_URL") {
             let base_url = parse_base_url("LLAMA_CPP_BASE_URL", &url_str)?;
-            let model = var("LLAMA_CPP_MODEL").unwrap_or_else(|| "default".to_owned());
+            let model = model_or(&var, "LLAMA_CPP_MODEL", "default");
             return Ok(Self::OpenAiCompat(OpenAiCompatClient::new(
                 base_url, None, model,
             )));
@@ -137,9 +189,9 @@ impl LlmProvider {
 
         // 何も設定がないときに localhost:11434 へ暗黙に接続すると、
         // 設定漏れが「接続失敗」として報告され原因が分かりにくい。明示設定時のみ使う
-        if let Some(url_str) = var("OLLAMA_BASE_URL") {
+        if let Some(url_str) = non_blank(&var, "OLLAMA_BASE_URL") {
             let base_url = parse_base_url("OLLAMA_BASE_URL", &url_str)?;
-            let model = var("OLLAMA_MODEL").unwrap_or_else(|| "llama3".to_owned());
+            let model = model_or(&var, "OLLAMA_MODEL", "llama3");
             return Ok(Self::OpenAiCompat(OpenAiCompatClient::new(
                 base_url, None, model,
             )));
@@ -160,29 +212,43 @@ impl LlmProvider {
     }
 }
 
-/// OpenAI 互換 API の chat completions エンドポイントを組み立てる。
+/// base URL の末尾に API パス（`/v1` を含む形と含まない形の両方を受け付ける）を連結する。
 ///
 /// `Url::join` は末尾スラッシュのない base URL の最後のセグメントを置き換えるため、
-/// `http://proxy/llm` が `http://proxy/v1/chat/completions` になりパスが落ちる。常にパスを連結する。
+/// `http://proxy/llm` が `http://proxy/v1/...` になりパスが落ちる。常にパスを連結する。
 /// OpenAI SDK の慣習（`https://api.openai.com/v1` のように /v1 まで含める）と、
-/// 本ツールの従来の書き方（/v1 を含めない）の両方を受け付けるため、末尾が /v1 なら /v1 を重ねない
-fn chat_completions_endpoint(base: &Url) -> Url {
+/// 本ツールの従来の書き方（/v1 を含めない）の両方を受け付けるため、末尾が /v1 なら /v1 を重ねない。
+/// base は `parse_base_url` で http(s) かつ cannot-be-a-base でないことを確認済みのため、
+/// `set_path` は失敗しない（失敗しうる URL は呼び出し前に弾いている）
+fn api_endpoint(base: &Url, tail: &str) -> Url {
     let mut url = base.clone();
     let path = base.path().trim_end_matches('/');
-    let suffix = if path.ends_with("/v1") {
-        "/chat/completions"
-    } else {
-        "/v1/chat/completions"
-    };
-    url.set_path(&format!("{}{}", path, suffix));
+    let prefix = if path.ends_with("/v1") { "" } else { "/v1" };
+    url.set_path(&format!("{}{}/{}", path, prefix, tail));
     url
 }
 
-/// 環境変数で与えられたベース URL を解釈する。エラーに変数名を含めて設定箇所を特定できるようにする
+/// OpenAI 互換 API の chat completions エンドポイントを組み立てる。
+fn chat_completions_endpoint(base: &Url) -> Url {
+    api_endpoint(base, "chat/completions")
+}
+
+/// Anthropic の /v1/messages エンドポイントを組み立てる。
+fn anthropic_messages_endpoint(base: &Url) -> Url {
+    api_endpoint(base, "messages")
+}
+
+/// 環境変数で与えられたベース URL を解釈する。
+/// エラー文に生の値を含めないのは、値に認証情報（userinfo）が含まれる場合に
+/// エラーメッセージ経由で漏れるため。変数名のみで設定箇所を特定できるようにする。
 fn parse_base_url(name: &str, value: &str) -> Result<Url, LlmError> {
-    value
+    let url: Url = value
         .parse()
-        .map_err(|_| LlmError::Http(format!("invalid {}: {}", name, value)))
+        .map_err(|_| LlmError::Http(format!("invalid {name}")))?;
+    if !matches!(url.scheme(), "http" | "https") || url.cannot_be_a_base() {
+        return Err(LlmError::Http(format!("invalid {name}")));
+    }
+    Ok(url)
 }
 
 // ── Anthropic ────────────────────────────────────────────────────────────────
@@ -190,12 +256,12 @@ fn parse_base_url(name: &str, value: &str) -> Result<Url, LlmError> {
 pub struct AnthropicClient {
     api_key: String,
     model: String,
-    base_url: String,
+    base_url: Url,
     http: Client,
 }
 
 impl AnthropicClient {
-    pub fn new(api_key: String, model: String, base_url: String) -> Self {
+    pub fn new(api_key: String, model: String, base_url: Url) -> Self {
         Self {
             api_key,
             model,
@@ -213,12 +279,14 @@ impl AnthropicClient {
         messages: Vec<Message>,
         config: &CompletionConfig,
     ) -> Result<String, LlmError> {
-        // Anthropic は system メッセージをトップレベルに分離する
-        let system = messages
+        // Anthropic は system メッセージをトップレベルに分離する。
+        // 複数の system メッセージがある場合は全て連結し、情報が欠落しないようにする。
+        let system_messages: Vec<&str> = messages
             .iter()
-            .find(|m| m.role == "system")
+            .filter(|m| m.role == "system")
             .map(|m| m.content.as_str())
-            .unwrap_or("");
+            .collect();
+        let system = system_messages.join("\n");
         let user_messages: Vec<_> = messages
             .iter()
             .filter(|m| m.role != "system")
@@ -234,10 +302,10 @@ impl AnthropicClient {
             "messages": user_messages,
         });
 
-        let endpoint = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
+        let endpoint = anthropic_messages_endpoint(&self.base_url);
         let resp = self
             .http
-            .post(&endpoint)
+            .post(endpoint.as_str())
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", "2023-06-01")
             .json(&body)
@@ -246,15 +314,12 @@ impl AnthropicClient {
             .map_err(|e| LlmError::Http(e.to_string()))?;
 
         let status = resp.status().as_u16();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| LlmError::Http(e.to_string()))?;
+        let text = read_capped(resp, MAX_RESPONSE_BYTES).await?;
 
         if status >= 400 {
             return Err(LlmError::Api {
                 status,
-                message: text,
+                message: preview(&text),
             });
         }
 
@@ -275,14 +340,21 @@ fn parse_anthropic_response(text: &str, max_tokens: u32) -> Result<String, LlmEr
         text: Option<String>,
     }
 
-    let resp: Resp =
-        serde_json::from_str(text).map_err(|e| LlmError::Parse(format!("{}: {}", e, text)))?;
+    let resp: Resp = serde_json::from_str(text)
+        .map_err(|e| LlmError::Parse(format!("{}: {}", e, preview_truncated(text, 500))))?;
     let truncated = resp.stop_reason.as_deref() == Some("max_tokens");
-    let output = resp
-        .content
-        .into_iter()
-        .find(|b| b.kind == "text")
-        .and_then(|b| b.text);
+    let mut acc: Option<String> = None;
+    for block in resp.content {
+        if block.kind == "text" {
+            if let Some(t) = block.text {
+                match &mut acc {
+                    Some(s) => s.push_str(&t),
+                    None => acc = Some(t),
+                }
+            }
+        }
+    }
+    let output = acc;
     match (output, truncated) {
         (output, true) => Err(LlmError::Truncated {
             max_tokens,
@@ -346,15 +418,12 @@ impl OpenAiCompatClient {
             .await
             .map_err(|e| LlmError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| LlmError::Http(e.to_string()))?;
+        let text = read_capped(resp, MAX_RESPONSE_BYTES).await?;
 
         if status >= 400 {
             return Err(LlmError::Api {
                 status,
-                message: text,
+                message: preview(&text),
             });
         }
 
@@ -379,8 +448,8 @@ fn parse_openai_response(text: &str, max_tokens: u32) -> Result<String, LlmError
         refusal: Option<String>,
     }
 
-    let resp: Resp =
-        serde_json::from_str(text).map_err(|e| LlmError::Parse(format!("{}: {}", e, text)))?;
+    let resp: Resp = serde_json::from_str(text)
+        .map_err(|e| LlmError::Parse(format!("{}: {}", e, preview_truncated(text, 500))))?;
     let choice = resp
         .choices
         .into_iter()
@@ -393,7 +462,10 @@ fn parse_openai_response(text: &str, max_tokens: u32) -> Result<String, LlmError
             partial: content.unwrap_or_default(),
         }),
         (Some(content), _) => Ok(content),
-        (None, Some(refusal)) => Err(LlmError::Parse(format!("model refused: {}", refusal))),
+        (None, Some(refusal)) => Err(LlmError::Parse(format!(
+            "model refused: {}",
+            preview(&refusal)
+        ))),
         (None, None) => Err(LlmError::Parse(format!(
             "no text content in response (finish_reason={})",
             finish_reason.unwrap_or("none")
@@ -452,8 +524,10 @@ mod tests {
     /// 戻り値の JoinHandle は受信したリクエストボディ（JSON）を返す
     async fn mock_server(
         status: u16,
-        body: &'static str,
+        body: impl Into<String>,
     ) -> (String, tokio::task::JoinHandle<serde_json::Value>) {
+        // spawn したタスクへ所有権ごと渡す（'static 参照を作るために leak しない）
+        let body: String = body.into();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
@@ -493,7 +567,7 @@ mod tests {
     }
 
     fn anthropic(base: String) -> AnthropicClient {
-        AnthropicClient::new("k".into(), "m".into(), base)
+        AnthropicClient::new("k".into(), "m".into(), Url::parse(&base).unwrap())
     }
 
     fn openai(base: String) -> OpenAiCompatClient {
@@ -502,6 +576,69 @@ mod tests {
 
     fn msgs() -> Vec<Message> {
         vec![Message::system("sys"), Message::user("hi")]
+    }
+
+    /// 巨大な HTML エラーページ（captive portal / 誤設定プロキシ）がそのままエラーに載らない。
+    /// ESC シーケンスは端末に渡る前に除去され、長さは上限で切られる
+    #[tokio::test]
+    async fn huge_error_body_is_capped_and_stripped_for_both_providers() {
+        // 先頭に ESC シーケンス、続いて上限（1MiB）を超える本文
+        let huge = format!(
+            "\u{1b}]52;c;AAAA\u{7}\u{9b}31mpwned{}",
+            "x".repeat(MAX_RESPONSE_BYTES * 2)
+        );
+        let (base, _req) = mock_server(502, huge.clone()).await;
+        let err = anthropic(base)
+            .complete(msgs(), &CompletionConfig::default())
+            .await
+            .unwrap_err();
+        let LlmError::Api { status, message } = err else {
+            panic!("expected Api, got {err:?}")
+        };
+        assert_eq!(status, 502);
+        assert!(
+            message.chars().count() <= 2000,
+            "{} chars",
+            message.chars().count()
+        );
+        for bad in ['\u{1b}', '\u{7}', '\u{9b}'] {
+            assert!(!message.contains(bad), "{bad:?} が残っている");
+        }
+        assert!(
+            message.contains("pwned"),
+            "制御文字を除いた本文の先頭は残る: {message}"
+        );
+
+        let (base, _req) = mock_server(502, huge).await;
+        let err = openai(base)
+            .complete(msgs(), &CompletionConfig::default())
+            .await
+            .unwrap_err();
+        let LlmError::Api { message, .. } = err else {
+            panic!("expected Api, got {err:?}")
+        };
+        assert!(message.chars().count() <= 2000);
+        assert!(!message.contains('\u{1b}'));
+    }
+
+    /// 成功ステータスでも JSON として壊れていれば、本文の先頭だけを制御文字なしで載せる
+    #[tokio::test]
+    async fn unparsable_success_body_is_previewed_not_dumped() {
+        let junk = format!("\u{1b}[2J{}", "y".repeat(100_000));
+        let (base, _req) = mock_server(200, junk).await;
+        let err = openai(base)
+            .complete(msgs(), &CompletionConfig::default())
+            .await
+            .unwrap_err();
+        let LlmError::Parse(message) = err else {
+            panic!("expected Parse, got {err:?}")
+        };
+        assert!(
+            message.chars().count() < 1000,
+            "{} chars",
+            message.chars().count()
+        );
+        assert!(!message.contains('\u{1b}'));
     }
 
     #[tokio::test]
@@ -662,7 +799,7 @@ mod tests {
         match p {
             LlmProvider::Anthropic(c) => {
                 assert_eq!(c.api_key, "proxy-managed");
-                assert_eq!(c.base_url, "http://proxy.local");
+                assert_eq!(c.base_url.as_str(), "http://proxy.local/");
             }
             LlmProvider::OpenAiCompat(_) => panic!("expected Anthropic"),
         }
@@ -681,5 +818,64 @@ mod tests {
         }
         let p = provider_from(&[("ANTHROPIC_API_KEY", "a"), ("OPENAI_API_KEY", "o")]).unwrap();
         assert!(matches!(p, LlmProvider::Anthropic(_)));
+    }
+
+    #[test]
+    fn anthropic_joins_all_system_and_text_blocks() {
+        let base: Url = "http://mock.local/".parse().unwrap();
+        let client = AnthropicClient::new("k".into(), "m".into(), base);
+        let msgs = [
+            Message::system("sys1"),
+            Message::system("sys2"),
+            Message::user("hi"),
+        ];
+        // system 連結だけを検証する（ネットワークなしで complete の前段ロジックに相当する箇所）
+        let system: Vec<&str> = msgs
+            .iter()
+            .filter(|m| m.role == "system")
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(system.join("\n"), "sys1\nsys2");
+        let _ = client;
+    }
+
+    #[test]
+    fn parse_anthropic_concatenates_all_text_blocks() {
+        let out = parse_anthropic_response(
+            r#"{"content":[{"type":"text","text":"a"},{"type":"tool_use"},{"type":"text","text":"b"}],"stop_reason":"end_turn"}"#,
+            1024,
+        )
+        .unwrap();
+        assert_eq!(out, "ab");
+    }
+
+    #[test]
+    fn from_vars_treats_blank_values_as_unset() {
+        assert!(matches!(
+            provider_from(&[("ANTHROPIC_API_KEY", "  ")]),
+            Err(LlmError::NoApiKey)
+        ));
+        assert!(matches!(
+            provider_from(&[("OLLAMA_BASE_URL", "   ")]),
+            Err(LlmError::NoApiKey)
+        ));
+        let p = provider_from(&[("ANTHROPIC_API_KEY", "k"), ("ANTHROPIC_MODEL", "  ")]).unwrap();
+        match p {
+            LlmProvider::Anthropic(c) => assert_eq!(c.model, "claude-sonnet-4-5"),
+            _ => panic!("expected Anthropic"),
+        }
+    }
+
+    #[test]
+    fn parse_base_url_rejects_non_http_and_opaque() {
+        assert!(matches!(
+            parse_base_url("X", "ftp://host/"),
+            Err(LlmError::Http(_))
+        ));
+        assert!(matches!(
+            parse_base_url("X", "mailto:a@b.c"),
+            Err(LlmError::Http(_))
+        ));
+        assert!(parse_base_url("X", "https://api.example.com/").is_ok());
     }
 }

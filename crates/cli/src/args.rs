@@ -19,7 +19,9 @@ pub struct Cli {
     pub max_chars: Option<usize>,
 
     /// タイムアウト秒数
-    #[arg(long, default_value = "30", global = true)]
+    ///
+    /// 0 は経路ごとに「無期限」と「即時」が混在し、極端に大きい値は期限計算で破綻するため範囲を設ける
+    #[arg(long, default_value = "30", global = true, value_parser = parse_timeout)]
     pub timeout: u64,
 
     /// SPA委譲先を明示指定（デフォルトは auto でSPA検出時に自動委譲）
@@ -104,6 +106,26 @@ pub enum OutputFormat {
     Markdown,
     Plain,
     Json,
+}
+
+/// `--timeout` に許す範囲（秒）。
+/// 0 は「無期限」と「即時」が経路ごとに混在し、極端に大きい値は期限計算（`Instant + Duration`）で
+/// 破綻しうるため、上下限を設ける
+const TIMEOUT_SECS: std::ops::RangeInclusive<u64> = 1..=3600;
+
+fn parse_timeout(s: &str) -> Result<u64, String> {
+    let value: u64 = s
+        .trim()
+        .parse()
+        .map_err(|_| format!("'{s}' is not a number of seconds"))?;
+    if !TIMEOUT_SECS.contains(&value) {
+        return Err(format!(
+            "timeout must be between {} and {} seconds",
+            TIMEOUT_SECS.start(),
+            TIMEOUT_SECS.end()
+        ));
+    }
+    Ok(value)
 }
 
 #[derive(ValueEnum, Clone, Debug)]
