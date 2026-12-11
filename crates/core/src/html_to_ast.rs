@@ -537,20 +537,23 @@ pub(crate) fn parse_tag_inner(inner: &str) -> (String, &str, bool, bool) {
 ///
 /// 引用符の中の `>` はタグ終端ではない（`<a title="a > b" href="/x">`）。
 /// 引用符を考慮せず最初の `>` で切ると、属性の途中でタグが終わったものとして扱ってしまう。
+/// なお HTML では非引用の属性値に `'` / `"` が現れうる（`<img src=/it's.png>`）ため、
+/// 値の開始（直前の非空白文字が `=`）の引用符だけを引用状態に入れる。
 pub(crate) fn find_tag_end(s: &str) -> Option<usize> {
     let mut quote: Option<u8> = None;
+    let mut after_equals = false;
     for (i, &b) in s.as_bytes().iter().enumerate() {
-        match quote {
-            Some(q) => {
-                if b == q {
-                    quote = None;
-                }
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
             }
-            None => match b {
-                b'"' | b'\'' => quote = Some(b),
-                b'>' => return Some(i),
-                _ => {}
-            },
+        } else if matches!(b, b'"' | b'\'') && after_equals {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        if !b.is_ascii_whitespace() {
+            after_equals = b == b'=';
         }
     }
     None
@@ -648,7 +651,10 @@ pub(crate) fn html_decode(s: &str) -> String {
 
 /// `&...;` を 1 つ解決する。戻り値は（文字, 消費バイト数）。未知の参照は None。
 fn decode_entity(s: &str) -> Option<(char, usize)> {
-    let end = s.find(';')?;
+    // `;` は名前部分（`&` を除いて最大 12 バイト）の中だけを探す。
+    // 残り全体から探すと、`&` が密で `;` が無い入力（クエリ文字列の連結など）で走査が二乗になる
+    let window = &s.as_bytes()[..s.len().min(13)];
+    let end = window.iter().position(|&b| b == b';')?;
     // `&` を除いた名前部分。極端に長いものは参照ではない
     if end == 0 || end > 12 {
         return None;
@@ -854,5 +860,30 @@ mod tests {
         assert_eq!(html_decode("&copy; &#169; &#xA9; &mdash;"), "© © © —");
         assert_eq!(html_decode("a&amp;lt;b"), "a&lt;b");
         assert_eq!(html_decode("&unknown; &"), "&unknown; &");
+    }
+
+    /// 非引用属性値の中の引用符（`src=/it's.png`）でタグを見失わない
+    #[test]
+    fn test_apostrophe_in_unquoted_attribute_does_not_swallow_tag() {
+        let doc = parse_html_to_ast(
+            "<html><body><img src=/it's.png><p>After</p></body></html>",
+            &base(),
+        );
+        assert!(
+            block_texts(&doc).iter().any(|t| t == "After"),
+            "{:?}",
+            doc.blocks
+        );
+    }
+
+    /// `&` が密で `;` が無い入力でも走査が二乗にならないこと
+    #[test]
+    fn test_dense_ampersands_complete_quickly() {
+        let text = "&".repeat(200_000);
+        let start = std::time::Instant::now();
+        let decoded = html_decode(&text);
+        assert_eq!(decoded, text);
+        // 二乗だと数十秒かかる。余裕を見て 5 秒で判定する
+        assert!(start.elapsed().as_secs_f64() < 5.0, "{:?}", start.elapsed());
     }
 }

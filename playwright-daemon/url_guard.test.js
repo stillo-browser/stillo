@@ -3,7 +3,13 @@
 // 実行: cd playwright-daemon && node --test
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { parseTargetUrl, isBlockedHost, shouldAbortRequest } = require('./url_guard');
+const {
+  parseTargetUrl,
+  isBlockedHost,
+  anyBlockedAddress,
+  shouldAbortRequest,
+  redirectChainIsBlocked,
+} = require('./url_guard');
 
 test('parseTargetUrl は http(s) 以外のスキームを拒否する', () => {
   for (const bad of ['file:///etc/passwd', 'chrome://settings', 'javascript:alert(1)', 'ftp://x/']) {
@@ -64,4 +70,28 @@ test('shouldAbortRequest は blockPrivate=true で内部宛てを止め、data: 
   assert.equal(shouldAbortRequest('https://example.com/x', true), false);
   assert.equal(shouldAbortRequest('data:text/plain,hi', true), false);
   assert.equal(shouldAbortRequest('blob:https://example.com/uuid', true), false);
+});
+
+test('anyBlockedAddress は解決結果に内部アドレスが含まれるか判定する', () => {
+  assert.equal(anyBlockedAddress(['8.8.8.8', '1.1.1.1']), false);
+  assert.equal(anyBlockedAddress(['8.8.8.8', '127.0.0.1']), true);
+  assert.equal(anyBlockedAddress(['::1']), true);
+  assert.equal(anyBlockedAddress(['2606:4700:4700::1111']), false);
+  assert.equal(anyBlockedAddress([]), false);
+});
+
+test('redirectChainIsBlocked はリダイレクト連鎖の内部アドレスを検出する', () => {
+  const chain = (urls) => {
+    // Playwright の Request 互換: url() と redirectedFrom() を持つ
+    const build = (i) => (i >= urls.length ? null : { url: () => urls[i], redirectedFrom: () => build(i + 1) });
+    return build(0);
+  };
+  assert.equal(redirectChainIsBlocked(chain(['https://example.com/', 'http://127.0.0.1:2375/']), true), true);
+  assert.equal(redirectChainIsBlocked(chain(['https://example.com/', 'https://example.com/x']), true), false);
+  // blockPrivate=false では内部アドレスでも止めない（ローカル開発サーバー用途）
+  assert.equal(redirectChainIsBlocked(chain(['http://127.0.0.1:3000/']), false), false);
+  assert.equal(redirectChainIsBlocked(null, true), false);
+  // 循環しても止まる
+  const looping = { url: () => 'https://example.com/', redirectedFrom() { return looping; } };
+  assert.equal(redirectChainIsBlocked(looping, false), false);
 });

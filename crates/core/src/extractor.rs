@@ -93,20 +93,27 @@ impl ContentExtractor {
 ///
 /// 相対リンクはブラウザでは `<base>` を基準に解決されるため、これを見ないと別ホストの
 /// アセットや記事リンクを誤ったホストへ解決してしまう。
+///
+/// WHATWG HTML の「document base URL」に合わせ、**href を持つ最初の `<base>` だけ**を見る。
+/// その href が解釈できない場合や scheme が `data:` / `javascript:` の場合は、2 個目以降の
+/// `<base>` を探さずページ URL に戻す（ブラウザと同じ挙動。後続を探すと、ブラウザが無視する
+/// `<base>` で別ホストへ解決してしまう）。
 pub(crate) fn document_base_url(root: &markup5ever_rcdom::Handle, page_url: &Url) -> Url {
     let mut stack = vec![root.clone()];
     while let Some(node) = stack.pop() {
         if let NodeData::Element { name, attrs, .. } = &node.data {
             if name.local.as_ref() == "base" {
-                if let Some(href) = attrs
+                let href = attrs
                     .borrow()
                     .iter()
                     .find(|a| a.name.local.as_ref() == "href")
-                    .map(|a| a.value.as_ref().to_owned())
-                {
-                    if let Ok(base) = page_url.join(&href) {
-                        return base;
-                    }
+                    .map(|a| a.value.as_ref().to_owned());
+                if let Some(href) = href {
+                    return page_url
+                        .join(&href)
+                        .ok()
+                        .filter(|base| !matches!(base.scheme(), "data" | "javascript"))
+                        .unwrap_or_else(|| page_url.clone());
                 }
             }
         }
@@ -256,13 +263,41 @@ fn sniff_charset_from_bytes(bytes: &[u8]) -> Option<String> {
     {
         let tag_start = pos + offset;
         let rest = &head[tag_start..];
-        let tag_end = rest.iter().position(|&b| b == b'>').unwrap_or(rest.len());
+        // 引用符の中の `>` はタグ終端ではない（`content="a > b"`）。最初の `>` で切ると
+        // 後続の charset を読み落として誤った文字コードでデコードしてしまう。
+        // 入力は非 UTF-8 のバイト列でもありうるため、文字列化せずバイト列のまま走査する
+        let tag_end = find_tag_end_bytes(rest).unwrap_or(rest.len());
         if let Some(label) = charset_in_tag(&rest[..tag_end]) {
             return Some(label);
         }
         pos = tag_start + tag_end.max(1);
         if pos >= head.len() {
             break;
+        }
+    }
+    None
+}
+
+/// `<` で始まるバイト列から、タグを終える `>` の位置を返す。
+///
+/// 引用符の中の `>` はタグ終端ではない。HTML の非引用属性値では `'` / `"` が文字として
+/// 現れうる（`src=/it's.png`）ため、値の開始（直前の非空白文字が `=`）の引用符だけを
+/// 引用状態に入れる。
+fn find_tag_end_bytes(tag: &[u8]) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    let mut after_equals = false;
+    for (i, &b) in tag.iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if matches!(b, b'"' | b'\'') && after_equals {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        if !b.is_ascii_whitespace() {
+            after_equals = b == b'=';
         }
     }
     None
@@ -791,5 +826,39 @@ mod tests {
         let (_, links) = extract_from(html);
         let anchor = links.iter().find(|l| l.href.path() == "/x").expect("link");
         assert_eq!(anchor.text, "visible");
+    }
+
+    /// `<base>` は href を持つ最初の 1 個だけを見る。解釈できない値や data:/javascript: は
+    /// ページ URL に戻し、後続の `<base>` で別ホストへ解決しない（ブラウザと同じ挙動）
+    #[test]
+    fn test_base_href_follows_browser_rules() {
+        for bad in ["javascript:void(0)", "data:text/html,x"] {
+            let html = format!(
+                r#"<html><head>
+                <base href="{bad}">
+                <base href="https://second.example/b/">
+                </head><body><article><p>Body text.</p><a href="rel">x</a></article></body></html>"#
+            );
+            let (_, links) = extract_from(&html);
+            let hrefs: Vec<&str> = links.iter().map(|l| l.href.as_str()).collect();
+            assert!(
+                hrefs.contains(&"https://example.com/docs/rel"),
+                "{bad}: {hrefs:?}"
+            );
+        }
+    }
+
+    /// meta タグの引用符内の `>` でタグを切らない（charset 宣言を見落とさない）
+    #[test]
+    fn test_charset_sniff_handles_gt_inside_quoted_meta_attribute() {
+        let html = "<html><head>\
+<meta name=\"description\" content=\"a > b\">\
+<meta name=\"keywords\" content=\"x\">\
+<style>p{}</style>\
+<meta charset=\"Shift_JIS\">\
+</head><body><p>日本語</p></body></html>";
+        let (sjis, _, _) = encoding_rs::SHIFT_JIS.encode(html);
+        let raw = raw_bytes(sjis.into_owned(), "text/html");
+        assert!(decode_bytes(&raw).contains("日本語"));
     }
 }

@@ -97,11 +97,15 @@ fn item_heading(
                     text: title.to_owned(),
                     href: url.to_string(),
                 }],
-                // `)` が URL に含まれると Markdown のリンクが途中で閉じるためパーセントエンコードする
+                // `)` が URL に含まれると Markdown のリンクが途中で閉じ、`\` は次の文字を
+                // エスケープして閉じ括弧が効かなくなるため、どちらもパーセントエンコードする
                 markdown: format!(
                     "## [{}]({})\n",
                     heading_text,
-                    url.as_str().replace('(', "%28").replace(')', "%29")
+                    url.as_str()
+                        .replace('\\', "%5C")
+                        .replace('(', "%28")
+                        .replace(')', "%29")
                 ),
             }
         }
@@ -300,19 +304,65 @@ fn parse_atom(root: roxmltree::Node, base_url: &Url) -> Option<BrowsePage> {
 /// 指定した名前の直接子要素のテキストコンテンツを返す。
 ///
 /// `Node::text()` は最初の子テキストしか返さず、`<title>Foo <b>bar</b></title>` のような
-/// 混在コンテンツや XHTML の `<content>` が欠けるため、子孫のテキストをすべて連結する。
+/// 混在コンテンツや XHTML の `<content>` が欠けるため、子孫のテキストを連結する。
+/// ブロック要素の境界では空白を挟む（`<p>Hello</p><p>World</p>` を `HelloWorld` にしない）。
 fn child_text(node: &roxmltree::Node, tag: &str) -> Option<String> {
     node.children()
         .find(|n| n.tag_name().name() == tag)
         .map(|n| {
-            n.descendants()
-                .filter(|d| d.is_text())
-                .filter_map(|d| d.text())
-                .collect::<String>()
+            let mut text = String::new();
+            collect_field_text(&n, &mut text);
+            crate::html_to_ast::collapse_whitespace(&text)
                 .trim()
                 .to_string()
         })
         .filter(|s| !s.is_empty())
+}
+
+/// 要素以下のテキストを、ブロック要素の前後で空白を挟みながら集める。
+fn collect_field_text(node: &roxmltree::Node, out: &mut String) {
+    for child in node.children() {
+        if child.is_text() {
+            if let Some(text) = child.text() {
+                out.push_str(text);
+            }
+            continue;
+        }
+        if !child.is_element() {
+            continue;
+        }
+        let tag = child.tag_name().name();
+        let block = crate::html_to_ast::is_generic_block(tag)
+            || matches!(
+                tag,
+                "p" | "li"
+                    | "tr"
+                    | "td"
+                    | "th"
+                    | "br"
+                    | "pre"
+                    | "blockquote"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "ul"
+                    | "ol"
+                    | "dl"
+                    | "dt"
+                    | "dd"
+                    | "table"
+            );
+        if block {
+            out.push(' ');
+        }
+        collect_field_text(&child, out);
+        if block {
+            out.push(' ');
+        }
+    }
 }
 
 /// Atom の entry から記事本体へのリンクを選ぶ。
@@ -566,5 +616,35 @@ mod tests {
         let xml =
             r#"<rss version="2.0"><channel><title>Foo <b>bar</b> baz</title></channel></rss>"#;
         assert_eq!(parse_rss_to_ast(xml, &base()).unwrap().title, "Foo bar baz");
+    }
+
+    /// ブロック要素の境界で語を連結しない（minify された XHTML の <p> 連結）
+    #[test]
+    fn test_block_boundaries_add_separator() {
+        let atom = r#"<feed xmlns="http://www.w3.org/2005/Atom"><title>T</title>
+<entry><title>A</title><link href="https://example.com/a"/>
+<content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>Hello</p><p>World</p></div></content>
+</entry></feed>"#;
+        let page = parse_rss_to_ast(atom, &base()).unwrap();
+        let text = format!("{:?}", page.doc.blocks);
+        assert!(text.contains("Hello World"), "{text}");
+
+        let rss = r#"<rss version="2.0"><channel><title>T</title>
+<item><title>A</title><link>https://example.com/a</link>
+<description>&lt;p&gt;Hello&lt;/p&gt;&lt;p&gt;World&lt;/p&gt;</description></item>
+</channel></rss>"#;
+        let page = parse_rss_to_ast(rss, &base()).unwrap();
+        let text = format!("{:?}", page.doc.blocks);
+        assert!(text.contains("Hello World"), "{text}");
+    }
+
+    /// Markdown のリンク先で `\` が閉じ括弧をエスケープしないよう、バックスラッシュも符号化する
+    #[test]
+    fn test_markdown_destination_escapes_backslash() {
+        let xml = r#"<rss version="2.0"><channel><title>T</title>
+<item><title>B</title><link>https://example.com/?q=a\b</link></item></channel></rss>"#;
+        let page = parse_rss_to_ast(xml, &base()).unwrap();
+        assert!(page.markdown.contains("%5C"), "{}", page.markdown);
+        assert!(!page.markdown.contains("\\"), "{}", page.markdown);
     }
 }

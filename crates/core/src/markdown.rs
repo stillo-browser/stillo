@@ -94,9 +94,8 @@ struct HtmlToMarkdown {
     pre_depth: usize,
     /// 現在の表の行で開いたセルの数。2 つ目以降のセルの前に区切りを入れる
     cell_count: usize,
-    /// コードフェンスの長さ。本文に含まれる最長のバッククォート連続より長くしないと
-    /// フェンスが途中で閉じて Markdown の構造が壊れる
-    fence: String,
+    /// 開いている `<pre>` の本文。内容に応じたフェンス長を決めるため、閉じるまで溜める
+    pre_buf: Option<String>,
     /// スキップ中の要素名（script / style）。中身は本文ではないので出力しない
     skip_tag: Option<String>,
     /// インラインコードの本文を溜める。閉じたときに内容に応じた長さのバッククォートで囲む
@@ -116,7 +115,7 @@ impl HtmlToMarkdown {
             lists: Vec::new(),
             pre_depth: 0,
             cell_count: 0,
-            fence: "```".to_owned(),
+            pre_buf: None,
             skip_tag: None,
             inline_code: None,
             suppressed_quotes: 0,
@@ -125,11 +124,6 @@ impl HtmlToMarkdown {
     }
 
     fn convert(&mut self, html: &str) {
-        // 本文中の最長バッククォート連続より長いフェンスを使う。短いと本文の ``` で
-        // フェンスが閉じ、以降が Markdown の別構造として解釈される
-        let longest = longest_backtick_run(html);
-        self.fence = "`".repeat(longest.saturating_add(1).max(3));
-
         let mut pos = 0;
         let bytes = html.as_bytes();
 
@@ -163,8 +157,13 @@ impl HtmlToMarkdown {
         }
     }
 
-    /// 閉じられなかった引用・リンクを外側へ畳み込んで最終出力を返す
+    /// 閉じられなかった引用・リンク・インラインコードを外側へ畳み込んで最終出力を返す。
+    ///
+    /// 閉じタグの無い `<code>` をここで捨てると、その内容（本文の一部）がまるごと消える。
+    /// 開いている frame へ書き戻してから frame を閉じる
     fn finish(mut self) -> String {
+        self.flush_inline_code();
+        self.flush_pre();
         while !self.frames.is_empty() {
             self.close_frame();
         }
@@ -191,6 +190,15 @@ impl HtmlToMarkdown {
             // 自己終了形は中身が続かないためスキップしない（以降の本文を捨てない）
             ("script" | "style" | "noscript", false, true) => return,
             _ => {}
+        }
+
+        // インラインコードの中のタグは記法を持たない。ここで `*` などを出力すると
+        // コード本文より先に書かれてスパンの外へ出てしまうため、閉じタグ以外は無視する
+        if self.inline_code.is_some() {
+            if tag == "code" && is_closing {
+                self.flush_inline_code();
+            }
+            return;
         }
 
         // リンク内のブロック要素（カード型リンクの見出しや段落）を Markdown 記法にすると
@@ -229,18 +237,16 @@ impl HtmlToMarkdown {
             ("code", true) if self.pre_depth == 0 => self.flush_inline_code(),
 
             ("pre", false) => {
-                self.ensure_line_break();
-                let fence = self.fence.clone();
-                self.push_str(&format!("\n{fence}\n"));
+                // 中身を溜めてから、内容（デコード済み）に現れる最長のバッククォート連続より
+                // 長いフェンスで囲む。生の HTML から測ると `&#96;` を見落とし、script/style の
+                // 中身まで数えて不要に長いフェンスを作ってしまう
+                self.flush_inline_code();
                 self.pre_depth += 1;
+                self.pre_buf = Some(String::new());
             }
             ("pre", true) => {
                 self.pre_depth = self.pre_depth.saturating_sub(1);
-                if !self.buf().ends_with('\n') {
-                    self.push_str("\n");
-                }
-                let fence = self.fence.clone();
-                self.push_str(&format!("{fence}\n\n"));
+                self.flush_pre();
             }
 
             ("blockquote", false) => {
@@ -393,7 +399,10 @@ impl HtmlToMarkdown {
             return;
         }
         if self.pre_depth > 0 {
-            self.push_str(text);
+            match self.pre_buf.as_mut() {
+                Some(buf) => buf.push_str(text),
+                None => self.push_str(text),
+            }
             return;
         }
         // HTML の空白の扱いに合わせて畳む。改行を残すと引用・リスト内で行が記法の外へはみ出す
@@ -426,6 +435,25 @@ impl HtmlToMarkdown {
         };
         let code = format!("{delim}{pad}{content}{pad}{delim}");
         self.push_str(&code);
+    }
+
+    /// 溜めていた `<pre>` の本文を、内容に応じた長さのフェンスで囲んで出力する。
+    /// 閉じタグが来なかった場合も呼ぶ（本文を捨てない）
+    fn flush_pre(&mut self) {
+        let Some(content) = self.pre_buf.take() else {
+            return;
+        };
+        if content.is_empty() {
+            return;
+        }
+        let content = if content.ends_with('\n') {
+            content
+        } else {
+            format!("{content}\n")
+        };
+        let fence = "`".repeat(longest_backtick_run(&content).saturating_add(1).max(3));
+        self.ensure_line_break();
+        self.push_str(&format!("\n{fence}\n{content}{fence}\n\n"));
     }
 
     /// 現在行に内容があれば改行する。空行やリスト記号だけの行では改行しない
@@ -737,5 +765,36 @@ mod tests {
         }
         let md = body_md(&html);
         assert!(md.contains("core"), "{md}");
+    }
+
+    /// 閉じられていない `<code>` の内容を捨てない（本文の一部が消える回帰の防止）
+    #[test]
+    fn test_unclosed_inline_code_keeps_its_text() {
+        let md = body_md("<p>before <code>unclosed</p>");
+        assert!(md.contains("before"), "{md}");
+        assert!(md.contains("unclosed"), "{md}");
+    }
+
+    /// フェンス長はデコード後の内容から測る（`&#96;` をバッククォートとして数える）
+    #[test]
+    fn test_fence_length_counts_decoded_backticks() {
+        let md = body_md("<pre><code>&#96;&#96;&#96;x</code></pre>");
+        assert!(md.contains("````"), "フェンスが短すぎる: {md}");
+        assert!(!md.contains("```\nx"), "3 連で閉じている: {md}");
+    }
+
+    /// 閉じられていない `<pre>` の本文も捨てない
+    #[test]
+    fn test_unclosed_pre_keeps_content() {
+        let md = body_md("<p>intro</p><pre>code here");
+        assert!(md.contains("code here"), "{md}");
+    }
+
+    /// インラインコード内の装飾タグがコードスパンの外へ出ない
+    #[test]
+    fn test_markup_inside_inline_code_stays_inside() {
+        let md = body_md("<p><code>a<i>b</i></code></p>");
+        assert!(md.contains("`ab`"), "{md}");
+        assert!(!md.contains("`a*b`"), "{md}");
     }
 }

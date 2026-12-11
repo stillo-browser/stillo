@@ -64,9 +64,43 @@ impl BrowsePage {
         }
         // Non-navigable hrefs (javascript:, data:, ...) must not reach LLM/browser link opening.
         self.links.retain(|l| is_navigable_url(&l.href));
-        self.markdown = strip_control_chars(&self.markdown);
+        // `markdown` は 'd' キーや MCP 経由でそのまま LLM に渡るため、AST/links と同じ
+        // 許可リストをここでも適用する（フィードの概要など、生テキスト由来のリンク記法が混入しうる）
+        self.markdown = strip_control_chars(&strip_unsafe_markdown_links(&self.markdown));
         self
     }
+}
+
+/// Markdown 中の `[text](dest)` のうち、dest のスキームが非ナビゲートなものをリンク記法から外す。
+///
+/// リンク先だけを落とし、`[text]` としてテキストは残す（内容を消さない）。
+/// 制御文字の除去と違い、ここは「リンクとして機能させない」ことが目的。
+fn strip_unsafe_markdown_links(markdown: &str) -> String {
+    let mut out = String::with_capacity(markdown.len());
+    let mut rest = markdown;
+    while let Some(pos) = rest.find("](") {
+        let dest_start = pos + 2;
+        let Some(close_rel) = rest[dest_start..].find(')') else {
+            break;
+        };
+        let close = dest_start + close_rel;
+        let dest = rest[dest_start..close].trim_start();
+        let scheme = dest
+            .split_once(':')
+            .map(|(scheme, _)| scheme.to_ascii_lowercase());
+        if matches!(
+            scheme.as_deref(),
+            Some("javascript" | "data" | "vbscript" | "file")
+        ) {
+            // `]` まではそのまま残し、`(dest)` を落とす
+            out.push_str(&rest[..pos + 1]);
+        } else {
+            out.push_str(&rest[..close + 1]);
+        }
+        rest = &rest[close + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn sanitize_document(doc: &mut Document) {
@@ -177,5 +211,30 @@ mod tests {
             panic!()
         };
         assert!(content.starts_with("    fn x()"));
+    }
+
+    /// markdown 内に残ったリンク記法にも許可リストを適用する
+    #[test]
+    fn markdown_links_with_unsafe_schemes_are_defused() {
+        let page = BrowsePage {
+            title: "T".into(),
+            url: Url::parse("https://example.com/").unwrap(),
+            doc: Document::default(),
+            links: vec![],
+            markdown: "see [a](javascript:alert(1)) and [b](https://ok.example/) and [c](data:text/html,x)"
+                .to_owned(),
+        }
+        .sanitize_for_terminal();
+        assert!(!page.markdown.contains("javascript:"), "{}", page.markdown);
+        assert!(!page.markdown.contains("data:text"), "{}", page.markdown);
+        // リンク先だけを外し、テキストは残す
+        assert!(page.markdown.contains("[a]"), "{}", page.markdown);
+        assert!(page.markdown.contains("[c]"), "{}", page.markdown);
+        // 安全なリンクはそのまま
+        assert!(
+            page.markdown.contains("[b](https://ok.example/)"),
+            "{}",
+            page.markdown
+        );
     }
 }

@@ -15,11 +15,15 @@ pub async fn run(args: &Value) -> Result<String> {
     let url = super::parse_http_url(args)?;
 
     let format = args["format"].as_str().unwrap_or("markdown");
-    // スキーマと実コードの言い回し差異を避けるため、この集合を正とする
-    if !matches!(format, "markdown" | "text" | "plain" | "json") {
+    // 受け付ける値の集合を 1 箇所で定義し、検証とエラー文の両方から使う。
+    // 二重に書くと、片方だけ増やしたときにエラー文が実際の受け付け集合と食い違う
+    const ACCEPTED_FORMATS: &str = "markdown, plain, text, json";
+    const FORMAT_ALIASES: [&str; 4] = ["markdown", "plain", "text", "json"];
+    if !FORMAT_ALIASES.contains(&format) {
         return Err(anyhow!(
-            "unsupported 'format' '{}': expected one of markdown, text, json",
-            format
+            "unsupported 'format' '{}': expected one of {}",
+            format,
+            ACCEPTED_FORMATS
         ));
     }
     // フェッチ前に検証し、引数の誤りでネットワークアクセスを無駄にしない

@@ -17,10 +17,17 @@
 'use strict';
 
 const net = require('net');
+const dns = require('dns');
 const fs = require('fs');
 const path = require('path');
 const { chromium } = require('playwright');
-const { MAX_REQUEST_CHARS, parseTargetUrl, shouldAbortRequest } = require('./url_guard');
+const {
+  MAX_REQUEST_CHARS,
+  parseTargetUrl,
+  anyBlockedAddress,
+  shouldAbortRequest,
+  redirectChainIsBlocked,
+} = require('./url_guard');
 
 // stillo 側（crates/fetcher/src/spa/playwright.rs の socket_candidates）と同じ優先順位。
 // $XDG_RUNTIME_DIR は所有者のみアクセス可能なため、誰でも書ける /tmp より優先する。
@@ -32,6 +39,45 @@ const SOCKET_PATH =
 const NAVIGATION_TIMEOUT_MS = 30_000;
 // load 後にバックグラウンド JS の描画を待つ固定遅延（ms）
 const POST_LOAD_DELAY_MS = 1_000;
+
+// context 単位で登録する route の判定は「現在処理中のリクエスト」の設定に依存する。
+// 同時に走ると互いの設定を上書きするため、リクエスト処理は直列化する（ローカル用途では十分）
+let activeBlockPrivate = false;
+let requestQueue = Promise.resolve();
+
+function enqueueRequest(task) {
+  const run = requestQueue.then(task, task);
+  // 失敗してもキューを止めない
+  requestQueue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+/// 内部アドレスへ解決されると分かったホスト。許可側は保存しない
+/// （TTL 0 の DNS で後から内部へ切り替える攻撃をキャッシュ越しに通さないため）
+const blockedHosts = new Set();
+
+/**
+ * ホスト名が内部アドレスへ解決されるか。リテラルのホストしか見ない `shouldAbortRequest` の穴を埋める。
+ *
+ * 解決に失敗したホストは接続もできないため、ここでは止めない（ページが壊れるのを避ける）。
+ * 名前解決を含む top-level の検査は stillo 側も行う。
+ */
+async function hostResolvesToBlocked(host) {
+  if (blockedHosts.has(host)) return true;
+  try {
+    const addrs = await dns.promises.lookup(host, { all: true, verbatim: true });
+    if (anyBlockedAddress(addrs.map((a) => a.address))) {
+      blockedHosts.add(host);
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * SPA がナビゲーション中に別パスへ離脱したかを判定する。
@@ -77,7 +123,7 @@ function removeStaleSocket() {
   fs.unlinkSync(SOCKET_PATH);
 }
 
-async function handleRequest(browser, socket, line) {
+async function handleRequest(context, socket, line) {
   let req;
   try {
     req = JSON.parse(line);
@@ -97,17 +143,11 @@ async function handleRequest(browser, socket, line) {
     return;
   }
   const blockPrivate = req.block_private === true;
+  activeBlockPrivate = blockPrivate;
 
-  const page = await browser.newPage();
+  const page = await context.newPage();
   try {
-    // ホスト名の名前解決まではここで見られないため、リテラルの内部アドレスだけを止める。
-    // 名前解決を含む検査は stillo 側（取得前後）が担い、これは多層防御の一層
-    await page.route('**/*', (route) => {
-      if (shouldAbortRequest(route.request().url(), blockPrivate)) {
-        return route.abort('blockedbyclient');
-      }
-      return route.continue();
-    });
+    // route は context 単位で登録済み（popup で開かれたページの要求も同じ判定を通る）。
     // networkidle はバックグラウンドポーリングが続くサイト（Qiita 等）で
     // 永遠に到達しないため、load + 固定遅延を基本戦略とする。
     const response = await page.goto(target.url.href, {
@@ -115,6 +155,16 @@ async function handleRequest(browser, socket, line) {
       timeout: NAVIGATION_TIMEOUT_MS,
     });
     await page.waitForTimeout(POST_LOAD_DELAY_MS);
+
+    // 公開 URL から内部アドレスへ 302 するケースは route が初回 URL しか見ないため、
+    // 連鎖を辿って検出する（本文は返さない）
+    if (
+      blockPrivate &&
+      redirectChainIsBlocked(response ? response.request() : null, blockPrivate)
+    ) {
+      socket.write(JSON.stringify({ error: 'blocked: redirect to a private address' }) + '\n');
+      return;
+    }
 
     // Mermaid embed 等、SPA が意図せず別パスへ遷移した場合は元 URL へ再ナビ。
     if (isNavigatedAway(req.url, page.url())) {
@@ -134,6 +184,7 @@ async function handleRequest(browser, socket, line) {
   } catch (e) {
     socket.write(JSON.stringify({ error: e.message }) + '\n');
   } finally {
+    activeBlockPrivate = false;
     await page.close();
   }
 }
@@ -142,6 +193,26 @@ async function main() {
   removeStaleSocket();
 
   const browser = await chromium.launch({ headless: true });
+  // サービスワーカーは route の傍受を迂回してリクエストを発行できるため無効化する。
+  // route は context 単位で登録し、window.open で開かれたページの要求も検査対象にする
+  // （page 単位の登録は popup を覆わない）
+  const context = await browser.newContext({ serviceWorkers: 'block' });
+  await context.route('**/*', async (route) => {
+    const requestUrl = route.request().url();
+    if (shouldAbortRequest(requestUrl, activeBlockPrivate)) {
+      return route.abort('blockedbyclient');
+    }
+    if (activeBlockPrivate) {
+      const parsed = new URL(requestUrl);
+      if (
+        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        (await hostResolvesToBlocked(parsed.hostname))
+      ) {
+        return route.abort('blockedbyclient');
+      }
+    }
+    return route.continue();
+  });
   console.log('Browser launched');
 
   const server = net.createServer((socket) => {
@@ -166,7 +237,7 @@ async function main() {
         const line = buf.slice(0, nl).trim();
         buf = buf.slice(nl + 1);
         if (line.length > 0) {
-          handleRequest(browser, socket, line).catch((e) => {
+          enqueueRequest(() => handleRequest(context, socket, line)).catch((e) => {
             socket.write(JSON.stringify({ error: String(e) }) + '\n');
           });
         }

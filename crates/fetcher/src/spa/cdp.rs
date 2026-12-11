@@ -156,7 +156,9 @@ fn check_debugger_ws_url(raw: &str, port: u16) -> Result<(), FetchError> {
             url.host_str().unwrap_or("")
         )));
     }
-    if url.port() != Some(port) {
+    // `url` クレートは既定ポートを省略するため、`ws://localhost:80/...` は port() が None になる。
+    // スキームの既定ポートを含めて比較する
+    if url.port_or_known_default() != Some(port) {
         return Err(FetchError::DelegationFailed(format!(
             "CDP: WebSocket port {:?} does not match the CDP port {}",
             url.port(),
@@ -164,6 +166,19 @@ fn check_debugger_ws_url(raw: &str, port: u16) -> Result<(), FetchError> {
         )));
     }
     Ok(())
+}
+
+/// ログに出す URL。クエリ文字列と userinfo を落とし、スキームとホストだけ残す。
+/// 遮断したリクエストの URL には認証トークンが載っていることがあるため
+#[cfg(feature = "cdp")]
+fn loggable_url(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(url) => match url.host_str() {
+            Some(host) => format!("{}://{}", url.scheme(), host),
+            None => url.scheme().to_owned(),
+        },
+        Err(_) => "(unparsable URL)".to_owned(),
+    }
 }
 
 /// ブラウザが発行しようとした各リクエストの検査係。
@@ -206,11 +221,15 @@ impl RequestGate {
         let Some(host) = url.host_str().map(str::to_owned) else {
             return true;
         };
-        if let Some(blocked) = self.verdicts.get(&host) {
-            return *blocked;
+        // 拒否だけを保存する。許可を保存すると、TTL 0 の DNS で「最初は公開、次は内部」に
+        // 切り替える攻撃を、同一タブ内の後続リクエストがキャッシュ越しに通してしまう
+        if self.verdicts.get(&host).copied().unwrap_or(false) {
+            return true;
         }
         let blocked = crate::net_guard::check_target(&url, true).await.is_err();
-        self.verdicts.insert(host, blocked);
+        if blocked {
+            self.verdicts.insert(host, true);
+        }
         blocked
     }
 }
@@ -233,7 +252,8 @@ where
     };
     let raw_url = event["params"]["request"]["url"].as_str().unwrap_or("");
     let (method, params) = if gate.should_block(raw_url).await {
-        tracing::debug!("CDP: blocking request to {}", raw_url);
+        // クエリ文字列にはトークンが載りうるため、スキームとホストだけを残す
+        tracing::debug!("CDP: blocking request to {}", loggable_url(raw_url));
         (
             "Fetch.failRequest",
             serde_json::json!({ "requestId": request_id, "errorReason": "BlockedByClient" }),
@@ -531,6 +551,9 @@ mod tests {
         ] {
             assert!(check_debugger_ws_url(ok, 9222).is_ok(), "{ok}");
         }
+        // スキーム既定ポート（ws=80）は URL 上で省略される。実効ポートで比較していることを確認する
+        assert!(check_debugger_ws_url("ws://localhost/devtools/page/ABC", 80).is_ok());
+        assert!(check_debugger_ws_url("ws://localhost:80/devtools/page/ABC", 80).is_ok());
         for bad in [
             // 別ホスト（ローカル SSRF）
             "ws://169.254.169.254:9222/x",

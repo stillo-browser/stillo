@@ -275,7 +275,11 @@ pub const MAX_RENDERED_RESULTS: usize = 100;
 pub fn render_results_markdown(query: &str, results: &[SearchResult]) -> String {
     let mut md = format!("# Search: {}\n\n", single_line(query));
     for (i, r) in results.iter().take(MAX_RENDERED_RESULTS).enumerate() {
-        md.push_str(&format!("## {}. {}\n", i + 1, single_line(&r.title)));
+        md.push_str(&format!(
+            "## {}. {}\n",
+            i + 1,
+            crate::markdown::escape_link_text(&crate::sanitize::strip_control_chars(&r.title))
+        ));
         md.push_str(&format!("*{}*\n\n", single_line(&r.display_url)));
         let snippet = single_line(&r.snippet);
         if !snippet.is_empty() {

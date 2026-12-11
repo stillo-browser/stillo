@@ -50,7 +50,6 @@ fn loggable_url(url: &Url) -> String {
 }
 
 /// stdout へ書く。読み取り側が先に閉じた場合（`stillo dump URL | head`）は成功として扱う。
-///
 /// `print!` / `println!` は書き込み失敗で panic するため、パイプ向けの主要な出力経路では使わない
 /// （`SIGPIPE` を無視する Rust では `head` が閉じた後に書くと Broken pipe になる）。
 fn print_out(text: &str) -> Result<()> {
@@ -62,6 +61,15 @@ fn print_out(text: &str) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
         Err(e) => Err(e.into()),
     }
+}
+
+/// stderr へ書く。読み取り側が閉じていても panic しない（案内が届かなくても致命的ではない）。
+/// `eprint!` は書き込み失敗で panic するため、終了直前の案内では使わない
+fn write_stderr(text: &str) {
+    use std::io::Write;
+    let stderr = std::io::stderr();
+    let mut lock = stderr.lock();
+    let _ = lock.write_all(text.as_bytes()).and_then(|()| lock.flush());
 }
 
 /// `qa` / `summarize` は自然文を返すため `--format` が効かない。
@@ -174,7 +182,7 @@ async fn main() -> Result<()> {
                 // ラッパースクリプトが「コマンドが成功した」と誤認する
                 use clap::CommandFactory;
                 let mut cmd = Cli::command();
-                eprint!("{}", cmd.render_help());
+                write_stderr(&cmd.render_help().to_string());
                 std::process::exit(2);
             }
         }
@@ -979,5 +987,20 @@ mod tests {
         assert!(out.starts_with("T\n\n"));
         assert!(out.contains("hello"));
         assert!(!out.contains("# "));
+    }
+
+    /// `-v` のデバッグログに出す URL は、資格情報・クエリ・フラグメントを含まない
+    #[test]
+    fn loggable_url_drops_credentials_query_and_fragment() {
+        let url: Url = "https://user:secret@example.com/path?token=abc#frag"
+            .parse()
+            .unwrap();
+        let shown = loggable_url(&url);
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(!shown.contains("user"), "{shown}");
+        assert!(!shown.contains("token"), "{shown}");
+        assert!(!shown.contains("abc"), "{shown}");
+        assert!(!shown.contains("frag"), "{shown}");
+        assert_eq!(shown, "https://example.com/path");
     }
 }

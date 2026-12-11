@@ -785,9 +785,16 @@ fn collect_meta(handle: &Handle, meta: &mut PageMetadata, base_url: &Url) {
                 }
                 (_, Some("og:title"), Some(c)) => meta.og_title = Some(strip_control_chars(&c)),
                 (_, Some("og:image"), Some(c)) => {
-                    // 相対 URL をページ基準で解決しないと、使う側が解釈できない
-                    if let Some(img) = base_url.join(&c).ok().filter(is_navigable_url) {
-                        meta.og_image = Some(img.to_string());
+                    // 空の content を join するとページ自身の URL になるため、値があるときだけ解決する
+                    let c = c.trim();
+                    if !c.is_empty() {
+                        if let Some(img) = base_url
+                            .join(c)
+                            .ok()
+                            .filter(|u| matches!(u.scheme(), "http" | "https"))
+                        {
+                            meta.og_image = Some(img.to_string());
+                        }
                     }
                 }
                 _ => {}

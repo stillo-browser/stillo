@@ -142,10 +142,30 @@ impl LlmProvider {
         fn model_or(var: &dyn Fn(&str) -> Option<String>, name: &str, default: &str) -> String {
             non_blank(var, name).unwrap_or_else(|| default.to_owned())
         }
+        /// キー付きプロバイダの base URL を決める。
+        ///
+        /// 「未設定」と「設定されているが空白」を区別する。後者を黙って既定エンドポイントに
+        /// 置き換えると、自前プロバイダ向けのキーがベンダー宛てに送られてしまう
+        /// （テンプレート変数が未展開のまま空で渡される構成で起こりうる）。
+        fn keyed_base_url(
+            var: &dyn Fn(&str) -> Option<String>,
+            name: &str,
+            default: &str,
+        ) -> Result<Url, LlmError> {
+            match var(name) {
+                None => Ok(default.parse().expect("default URL is valid")),
+                Some(value) if value.trim().is_empty() => {
+                    Err(LlmError::Http(format!("invalid {name}: set but empty")))
+                }
+                Some(value) => parse_base_url(name, value.trim()),
+            }
+        }
 
         let anthropic_base = non_blank(&var, "ANTHROPIC_BASE_URL");
         let anthropic_key = non_blank(&var, "ANTHROPIC_API_KEY");
 
+        // キーも base URL も無ければ Anthropic を選ばない。キーが無く base URL だけ空文字で
+        // 設定されている場合も「未設定」と同義に扱う（プロキシ構成のテンプレート対策）
         if anthropic_key.is_some() || anthropic_base.is_some() {
             // ANTHROPIC_BASE_URL で Anthropic 互換 API のカスタムプロバイダを指定し、API キーを設定しない構成向けのフォールバック。
             // 認証が不要なプロバイダでも x-api-key フィールド自体は必須のものがあるため、ヘッダを省かずダミー値を送る。
@@ -154,22 +174,16 @@ impl LlmProvider {
             let model = model_or(&var, "ANTHROPIC_MODEL", "claude-sonnet-4-5");
             let url = match anthropic_base {
                 Some(u) => parse_base_url("ANTHROPIC_BASE_URL", &u)?,
-                None => "https://api.anthropic.com"
-                    .parse()
-                    .expect("default URL is valid"),
+                None => keyed_base_url(&var, "ANTHROPIC_BASE_URL", "https://api.anthropic.com")?,
             };
             return Ok(Self::Anthropic(AnthropicClient::new(key, model, url)));
         }
 
         if let Some(api_key) = non_blank(&var, "OPENAI_API_KEY") {
             // 不正な OPENAI_BASE_URL を黙って api.openai.com に置き換えると、
-            // 別プロバイダー向けのキーを OpenAI へ送ってしまうためエラーにする
-            let base_url = match non_blank(&var, "OPENAI_BASE_URL") {
-                Some(u) => parse_base_url("OPENAI_BASE_URL", &u)?,
-                None => "https://api.openai.com/"
-                    .parse()
-                    .expect("default URL is valid"),
-            };
+            // 別プロバイダー向けのキーを OpenAI へ送ってしまうためエラーにする。
+            // 「設定されているが空」も同じ理由でエラーにする
+            let base_url = keyed_base_url(&var, "OPENAI_BASE_URL", "https://api.openai.com/")?;
             let model = model_or(&var, "OPENAI_MODEL", "gpt-4o-mini");
             return Ok(Self::OpenAiCompat(OpenAiCompatClient::new(
                 base_url,
@@ -793,6 +807,33 @@ mod tests {
         ));
     }
 
+    /// base URL が「設定されているが空」のとき、キー付きプロバイダでは黙って既定エンドポイントへ
+    /// 送らずエラーにする（未展開のテンプレート変数で別ベンダーへキーが飛ぶのを防ぐ）
+    #[test]
+    fn blank_base_url_with_key_is_an_error_not_the_vendor_default() {
+        for (key, base) in [
+            ("OPENAI_API_KEY", "OPENAI_BASE_URL"),
+            ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"),
+        ] {
+            for blank in ["", "   "] {
+                let err = match provider_from(&[(key, "k"), (base, blank)]) {
+                    Err(e) => e,
+                    Ok(_) => panic!("{key}/{base}: expected an error, got a provider"),
+                };
+                assert!(
+                    matches!(&err, LlmError::Http(m) if m.contains(base)),
+                    "{key}/{base}: {err:?}"
+                );
+            }
+        }
+
+        // キーが無く base URL だけ空文字の場合は「未設定」として扱い、プロバイダを選ばない
+        assert!(matches!(
+            provider_from(&[("ANTHROPIC_BASE_URL", "")]),
+            Err(LlmError::NoApiKey)
+        ));
+    }
+
     #[test]
     fn from_env_anthropic_base_url_only_uses_placeholder_key() {
         let p = provider_from(&[("ANTHROPIC_BASE_URL", "http://proxy.local")]).unwrap();
@@ -820,23 +861,31 @@ mod tests {
         assert!(matches!(p, LlmProvider::Anthropic(_)));
     }
 
-    #[test]
-    fn anthropic_joins_all_system_and_text_blocks() {
-        let base: Url = "http://mock.local/".parse().unwrap();
-        let client = AnthropicClient::new("k".into(), "m".into(), base);
+    /// 複数の system メッセージが実際に送信本文で連結されること。
+    /// テスト内で join を再実装すると、実装が `.find()` に戻っても通ってしまうため、
+    /// モックサーバーで受信したリクエスト本文を検証する
+    #[tokio::test]
+    async fn anthropic_joins_all_system_and_text_blocks() {
+        let (base, req) = mock_server(
+            200,
+            r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}"#,
+        )
+        .await;
         let msgs = [
             Message::system("sys1"),
             Message::system("sys2"),
             Message::user("hi"),
         ];
-        // system 連結だけを検証する（ネットワークなしで complete の前段ロジックに相当する箇所）
-        let system: Vec<&str> = msgs
-            .iter()
-            .filter(|m| m.role == "system")
-            .map(|m| m.content.as_str())
-            .collect();
-        assert_eq!(system.join("\n"), "sys1\nsys2");
-        let _ = client;
+        let out = anthropic(base)
+            .complete(msgs.to_vec(), &CompletionConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(out, "ok");
+        let body = req.await.unwrap();
+        assert_eq!(body["system"], "sys1\nsys2");
+        // system はトップレベルへ分離され、messages には user だけが残る
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(body["messages"][0]["role"], "user");
     }
 
     #[test]

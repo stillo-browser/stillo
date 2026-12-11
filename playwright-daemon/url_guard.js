@@ -115,6 +115,18 @@ function isBlockedHost(rawHost) {
 }
 
 /**
+ * 解決済み IP の一覧に内部アドレスが 1 つでも含まれるか。
+ *
+ * `shouldAbortRequest` はリテラルのホストしか判定できないため、ホスト名が内部 IP に解決される
+ * ケース（DNS リバインディングや社内ドメイン）は、呼び出し側が解決結果をこれに渡して判定する。
+ *
+ * @param {string[]} addresses
+ */
+function anyBlockedAddress(addresses) {
+  return addresses.some((address) => isBlockedHost(String(address)));
+}
+
+/**
  * ブラウザが発行するリクエスト（ナビゲーション・サブリソース）を中断すべきか。
  * `blockPrivate` が false のときもスキームの検査は行う。
  *
@@ -136,9 +148,34 @@ function shouldAbortRequest(requestUrl, blockPrivate) {
   return blockPrivate && isBlockedHost(url.hostname);
 }
 
+/**
+ * ナビゲーションのリダイレクト連鎖に、中断すべき URL が含まれるか。
+ *
+ * `route` のハンドラはリダイレクトの初回 URL しか渡さないことがあるため、公開 URL から
+ * 内部アドレスへ 302 するケースは route だけでは止められない。取得後に連鎖を辿って確認する。
+ *
+ * request は Playwright の Request 互換（`url()` と `redirectedFrom()` を持つ）を想定する。
+ *
+ * @param {{url: () => string, redirectedFrom: () => any} | null} request
+ * @param {boolean} blockPrivate
+ */
+function redirectChainIsBlocked(request, blockPrivate) {
+  let req = request;
+  // 壊れた実装で連鎖が循環しても止まるよう回数に上限を置く
+  for (let depth = 0; req && depth < 20; depth += 1) {
+    if (shouldAbortRequest(req.url(), blockPrivate)) {
+      return true;
+    }
+    req = req.redirectedFrom();
+  }
+  return false;
+}
+
 module.exports = {
   MAX_REQUEST_CHARS,
   parseTargetUrl,
   isBlockedHost,
+  anyBlockedAddress,
   shouldAbortRequest,
+  redirectChainIsBlocked,
 };
