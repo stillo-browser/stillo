@@ -35,6 +35,54 @@ fn private_network_policy() -> PrivateNetworkPolicy {
     }
 }
 
+/// ログに出す URL。クエリ文字列と userinfo（`?token=…` / `user:pass@`）を落とす。
+///
+/// `-v` のデバッグログは端末やログファイルに残るため、認証情報を含みうる部分をそのまま出さない
+fn loggable_url(url: &Url) -> String {
+    let mut shown = url.clone();
+    // userinfo は url クレートでは username/password で保持されるが、`set_*` で消すより
+    // ホスト以降を組み立てた方が取りこぼしがない
+    shown.set_password(None).ok();
+    shown.set_query(None);
+    let _ = shown.set_username("");
+    shown.set_fragment(None);
+    shown.to_string()
+}
+
+/// stdout へ書く。読み取り側が先に閉じた場合（`stillo dump URL | head`）は成功として扱う。
+/// `print!` / `println!` は書き込み失敗で panic するため、パイプ向けの主要な出力経路では使わない
+/// （`SIGPIPE` を無視する Rust では `head` が閉じた後に書くと Broken pipe になる）。
+fn print_out(text: &str) -> Result<()> {
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    match lock.write_all(text.as_bytes()).and_then(|()| lock.flush()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// stderr へ書く。読み取り側が閉じていても panic しない（案内が届かなくても致命的ではない）。
+/// `eprint!` は書き込み失敗で panic するため、終了直前の案内では使わない
+fn write_stderr(text: &str) {
+    use std::io::Write;
+    let stderr = std::io::stderr();
+    let mut lock = stderr.lock();
+    let _ = lock.write_all(text.as_bytes()).and_then(|()| lock.flush());
+}
+
+/// `qa` / `summarize` は自然文を返すため `--format` が効かない。
+/// 黙って無視すると `--format json` を信じたスクリプトが散文を JSON として解釈するため、拒否する
+fn reject_machine_format(format: &OutputFormat, command: &str) -> Result<()> {
+    if matches!(format, OutputFormat::Json) {
+        anyhow::bail!(
+            "--format json is not supported for {command}; it prints plain prose. Drop the flag or use the default format"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -75,11 +123,13 @@ async fn main() -> Result<()> {
             browse(&url, cli.timeout, del.as_ref(), no_del, &fmt, max).await?;
         }
         Some(Command::Qa { question, url }) => {
+            reject_machine_format(&cli.format, "qa")?;
             let del = cli.delegate.clone();
             let no_del = cli.no_delegate;
             qa(&question, &url, cli.timeout, del.as_ref(), no_del).await?;
         }
         Some(Command::Summarize { url }) => {
+            reject_machine_format(&cli.format, "summarize")?;
             let del = cli.delegate.clone();
             let no_del = cli.no_delegate;
             summarize(&url, cli.timeout, del.as_ref(), no_del).await?;
@@ -128,8 +178,12 @@ async fn main() -> Result<()> {
                 )
                 .await?;
             } else {
+                // 引数なしは「使い方の誤り」として扱う。ヘルプを stdout に出して 0 で終わると、
+                // ラッパースクリプトが「コマンドが成功した」と誤認する
                 use clap::CommandFactory;
-                Cli::command().print_help()?;
+                let mut cmd = Cli::command();
+                write_stderr(&cmd.render_help().to_string());
+                std::process::exit(2);
             }
         }
     }
@@ -162,11 +216,11 @@ async fn browse_page(
     max_chars: Option<usize>,
 ) -> Result<()> {
     if !is_interactive() {
-        print!(
-            "{}",
-            render_page(&page.sanitize_for_terminal(), format, max_chars)
-        );
-        return Ok(());
+        return print_out(&render_page(
+            &page.sanitize_for_terminal(),
+            format,
+            max_chars,
+        ));
     }
 
     let mut browser = TuiBrowser::new(page);
@@ -217,10 +271,11 @@ async fn browse_page(
             TuiResult::Quit => break false,
         }
     };
-    // Markdown は元の画面（またはリダイレクト先）に出すため、alternate screen を抜けてから書く
+    // Markdown は元の画面（またはリダイレクト先）に出すため、alternate screen を抜けてから書く。
+    // ページ由来の文字列なので、パイプ出力の経路と同じく制御文字を落としてから書く
     session.end();
     if dump {
-        print!("{}", browser.markdown());
+        print_out(&stillo_core::strip_control_chars(browser.markdown()))?;
     }
     Ok(())
 }
@@ -300,8 +355,9 @@ fn raw_to_browse_page(
     let is_markdown = ct.contains("markdown") || ct.contains("text/plain");
 
     if is_feed {
-        let text = String::from_utf8_lossy(&raw.bytes);
-        if let Some(page) = stillo_core::parse_rss_to_ast(&text, &raw.url) {
+        // XML 宣言の encoding に従ってデコードする。from_utf8_lossy で先に潰すと、Shift_JIS や
+        // ISO-8859-1 のフィードが U+FFFD だらけになる
+        if let Some(page) = stillo_core::parse_rss_to_ast_bytes(&raw.bytes, &raw.url) {
             return Ok(page);
         }
         // フィードと判定したがパース失敗の場合は HTML として処理するためフォールスルーする
@@ -352,7 +408,8 @@ async fn fetch_raw(
     // 起点が公開アドレスなら、フレームと委譲先も公開アドレスに限る
     let guard = fetcher.derived_guard(url).await;
 
-    tracing::debug!("fetching {}", url);
+    // クエリ文字列・userinfo にはトークンが載ることがあるため、ホストとパスだけをログに出す
+    tracing::debug!("fetching {}", loggable_url(url));
     let raw = fetcher
         .fetch_with_guard(url, guard)
         .await
@@ -458,8 +515,7 @@ async fn dump(
     let page = raw_to_browse_page(raw)
         .with_context(|| "failed to extract content")?
         .sanitize_for_terminal();
-    print!("{}", render_page(&page, format, max_chars));
-    Ok(())
+    print_out(&render_page(&page, format, max_chars))
 }
 
 /// 端末が対話的か。TUI は端末を必要とするため、パイプ・リダイレクト時はテキストに切り替える。
@@ -593,8 +649,7 @@ async fn qa(
     let answer = accept_truncated(llm.complete(messages, &CompletionConfig::default()).await)
         .context("LLM request failed")?;
     // LLM の回答はページ内容を含みうるため、制御文字を除去してから出力する
-    println!("{}", stillo_core::strip_control_chars(&answer));
-    Ok(())
+    print_out(&format!("{}\n", stillo_core::strip_control_chars(&answer)))
 }
 
 async fn summarize(
@@ -608,8 +663,7 @@ async fn summarize(
     let messages = prompts::summarize_prompt(&doc);
     let summary = accept_truncated(llm.complete(messages, &CompletionConfig::default()).await)
         .context("LLM request failed")?;
-    println!("{}", stillo_core::strip_control_chars(&summary));
-    Ok(())
+    print_out(&format!("{}\n", stillo_core::strip_control_chars(&summary)))
 }
 
 async fn extract_fields(
@@ -633,11 +687,9 @@ async fn extract_fields(
     // パースできない出力をそのまま流すと、スクリプト側が「成功した壊れた JSON」を受け取る
     if matches!(format, OutputFormat::Json) {
         let normalized = stillo_llm::normalize_json_output(&result)?;
-        println!("{}", normalized);
-        return Ok(());
+        return print_out(&format!("{}\n", normalized));
     }
-    println!("{}", stillo_core::strip_control_chars(&result));
-    Ok(())
+    print_out(&format!("{}\n", stillo_core::strip_control_chars(&result)))
 }
 
 /// max_tokens 到達で打ち切られた自然文の応答を、警告付きで部分出力として受け入れる。
@@ -729,16 +781,31 @@ fn build_delegation_chain(delegate: Option<&DelegateTarget>) -> SpaDelegationCha
             })
         }
         Some(DelegateTarget::Firecrawl) => {
-            let base_url = std::env::var("FIRECRAWL_URL")
-                .ok()
-                .and_then(|u| u.parse().ok())
-                .unwrap_or_else(|| "https://api.firecrawl.dev/".parse().unwrap());
-            let api_key = std::env::var("FIRECRAWL_API_KEY").unwrap_or_default();
-            SpaDelegationChain::with_single_target(DelegationTarget::Firecrawl {
-                base_url,
-                api_key,
-            })
+            // 未設定のときだけ公式エンドポイントを使う。設定されているのに解釈できない URL を
+            // 黙って公式エンドポイントに置き換えると、自前ホスト向けの API キーと閲覧先 URL が
+            // 第三者のサービスへ送られてしまうため、利用不可として扱う（LLM 側の base URL と同じ方針）
+            let target = match firecrawl_base_url(std::env::var("FIRECRAWL_URL").ok().as_deref()) {
+                Ok(base_url) => DelegationTarget::Firecrawl {
+                    base_url,
+                    api_key: std::env::var("FIRECRAWL_API_KEY").unwrap_or_default(),
+                },
+                Err(reason) => DelegationTarget::Unavailable { reason },
+            };
+            SpaDelegationChain::with_single_target(target)
         }
+    }
+}
+
+/// Firecrawl のベース URL を決める。未設定（または空）なら公式エンドポイント。
+/// 設定があるのに http(s) の URL として解釈できなければ、値は含めずに変数名だけでエラーにする
+/// （値に認証情報が含まれうるため）。
+fn firecrawl_base_url(value: Option<&str>) -> std::result::Result<Url, String> {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(Url::parse("https://api.firecrawl.dev/").expect("static URL is valid")),
+        Some(v) => Url::parse(v)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some())
+            .ok_or_else(|| "FIRECRAWL_URL is set but is not a valid http(s) URL".to_owned()),
     }
 }
 
@@ -746,6 +813,52 @@ fn build_delegation_chain(delegate: Option<&DelegateTarget>) -> SpaDelegationCha
 mod tests {
     use super::*;
     use stillo_core::{Block, Document, Inline};
+
+    /// FIRECRAWL_URL が不正なとき、公式エンドポイントへ黙って置き換えない（API キーの誤送信を防ぐ）
+    #[test]
+    fn firecrawl_base_url_never_falls_back_when_set_but_invalid() {
+        // 未設定・空白だけなら公式エンドポイント
+        for unset in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                firecrawl_base_url(unset).unwrap().as_str(),
+                "https://api.firecrawl.dev/",
+                "{unset:?}"
+            );
+        }
+        // 自前ホストは尊重する
+        assert_eq!(
+            firecrawl_base_url(Some("http://localhost:3002/"))
+                .unwrap()
+                .as_str(),
+            "http://localhost:3002/"
+        );
+        // 設定があるのに不正（スキーム欠落・非 http(s)・ホストなし）はエラー。値そのものは出さない
+        for bad in [
+            "localhost:3002",
+            "not a url",
+            "ftp://firecrawl.local/",
+            "file:///x",
+            "http://",
+        ] {
+            let err = firecrawl_base_url(Some(bad)).unwrap_err();
+            assert!(err.contains("FIRECRAWL_URL"), "{bad}: {err}");
+            assert!(!err.contains(bad), "エラーに値を含めない: {bad}: {err}");
+        }
+    }
+
+    /// 不正な FIRECRAWL_URL では委譲先そのものが使えなくなり、API キーを送る先がない
+    #[test]
+    fn invalid_firecrawl_url_makes_target_unavailable() {
+        // 環境変数を書き換えるテストは並列実行と競合するため、判定関数だけを検証する
+        let target = match firecrawl_base_url(Some("oops")) {
+            Ok(base_url) => DelegationTarget::Firecrawl {
+                base_url,
+                api_key: "secret".into(),
+            },
+            Err(reason) => DelegationTarget::Unavailable { reason },
+        };
+        assert!(matches!(target, DelegationTarget::Unavailable { .. }));
+    }
 
     /// 検索結果ページの URL からクエリを復元でき、リロードで再検索できること
     #[test]
@@ -874,5 +987,20 @@ mod tests {
         assert!(out.starts_with("T\n\n"));
         assert!(out.contains("hello"));
         assert!(!out.contains("# "));
+    }
+
+    /// `-v` のデバッグログに出す URL は、資格情報・クエリ・フラグメントを含まない
+    #[test]
+    fn loggable_url_drops_credentials_query_and_fragment() {
+        let url: Url = "https://user:secret@example.com/path?token=abc#frag"
+            .parse()
+            .unwrap();
+        let shown = loggable_url(&url);
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(!shown.contains("user"), "{shown}");
+        assert!(!shown.contains("token"), "{shown}");
+        assert!(!shown.contains("abc"), "{shown}");
+        assert!(!shown.contains("frag"), "{shown}");
+        assert_eq!(shown, "https://example.com/path");
     }
 }

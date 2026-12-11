@@ -1,31 +1,23 @@
 use crate::document::{ExtractedContent, MarkdownDocument};
-use crate::html_to_ast::{collapse_whitespace, is_generic_block, is_tag_start};
+use crate::html_to_ast::{
+    collapse_whitespace, extract_attr, find_tag_end, html_decode, is_generic_block, is_tag_start,
+    parse_tag_inner as parse_tag,
+};
 use crate::sanitize::is_navigable_url;
 use chrono::{DateTime, Utc};
 
 #[derive(Debug, Clone)]
 pub struct MarkdownConfig {
-    pub max_line_width: usize,
+    /// 末尾にリンク一覧を付けるか
     pub include_links: bool,
-    pub include_images: bool,
-    pub heading_style: HeadingStyle,
 }
 
 impl Default for MarkdownConfig {
     fn default() -> Self {
         Self {
-            max_line_width: 80,
             include_links: true,
-            include_images: false,
-            heading_style: HeadingStyle::Atx,
         }
     }
-}
-
-#[derive(Debug, Clone)]
-pub enum HeadingStyle {
-    Atx,
-    Setext,
 }
 
 pub struct MarkdownSerializer {
@@ -100,8 +92,17 @@ struct HtmlToMarkdown {
     lists: Vec<Option<usize>>,
     /// pre の内側では空白・改行をそのまま残す
     pre_depth: usize,
-    /// 現在の表の行で開いたセル数。2 つ目以降のセルの前に区切りを入れる
+    /// 現在の表の行で開いたセルの数。2 つ目以降のセルの前に区切りを入れる
     cell_count: usize,
+    /// 開いている `<pre>` の本文。内容に応じたフェンス長を決めるため、閉じるまで溜める
+    pre_buf: Option<String>,
+    /// スキップ中の要素名（script / style）。中身は本文ではないので出力しない
+    skip_tag: Option<String>,
+    /// インラインコードの本文を溜める。閉じたときに内容に応じた長さのバッククォートで囲む
+    inline_code: Option<String>,
+    /// 上限で frame を積まなかった回数（対応する閉じタグで消費する）
+    suppressed_quotes: usize,
+    suppressed_links: usize,
 }
 
 impl HtmlToMarkdown {
@@ -114,6 +115,11 @@ impl HtmlToMarkdown {
             lists: Vec::new(),
             pre_depth: 0,
             cell_count: 0,
+            pre_buf: None,
+            skip_tag: None,
+            inline_code: None,
+            suppressed_quotes: 0,
+            suppressed_links: 0,
         }
     }
 
@@ -124,7 +130,7 @@ impl HtmlToMarkdown {
         while pos < html.len() {
             let is_lt = bytes[pos] == b'<';
             if is_lt && is_tag_start(bytes.get(pos + 1)) {
-                let Some(close_offset) = html[pos..].find('>') else {
+                let Some(close_offset) = find_tag_end(&html[pos..]) else {
                     // 閉じる `>` がないので以降はタグではない。テキストとして読んで終える
                     self.push_text(&html_decode(&html[pos..]));
                     break;
@@ -144,13 +150,20 @@ impl HtmlToMarkdown {
                 .map(|i| search_from + i)
                 .unwrap_or(html.len());
             let text = html_decode(&html[pos..next]);
-            self.push_text(&text);
+            if self.skip_tag.is_none() {
+                self.push_text(&text);
+            }
             pos = next;
         }
     }
 
-    /// 閉じられなかった引用・リンクを外側へ畳み込んで最終出力を返す
+    /// 閉じられなかった引用・リンク・インラインコードを外側へ畳み込んで最終出力を返す。
+    ///
+    /// 閉じタグの無い `<code>` をここで捨てると、その内容（本文の一部）がまるごと消える。
+    /// 開いている frame へ書き戻してから frame を閉じる
     fn finish(mut self) -> String {
+        self.flush_inline_code();
+        self.flush_pre();
         while !self.frames.is_empty() {
             self.close_frame();
         }
@@ -161,7 +174,33 @@ impl HtmlToMarkdown {
         self.frames.iter().any(|f| matches!(f, Frame::Link { .. }))
     }
 
-    fn handle_tag(&mut self, tag: &str, attrs: &str, is_closing: bool, _is_self_closing: bool) {
+    fn handle_tag(&mut self, tag: &str, attrs: &str, is_closing: bool, is_self_closing: bool) {
+        // スキップ中の要素の中は、対応する閉じタグまで何も出力しない
+        if let Some(skip) = self.skip_tag.clone() {
+            if is_closing && tag == skip {
+                self.skip_tag = None;
+            }
+            return;
+        }
+        match (tag, is_closing, is_self_closing) {
+            ("script" | "style" | "noscript", false, false) => {
+                self.skip_tag = Some(tag.to_owned());
+                return;
+            }
+            // 自己終了形は中身が続かないためスキップしない（以降の本文を捨てない）
+            ("script" | "style" | "noscript", false, true) => return,
+            _ => {}
+        }
+
+        // インラインコードの中のタグは記法を持たない。ここで `*` などを出力すると
+        // コード本文より先に書かれてスパンの外へ出てしまうため、閉じタグ以外は無視する
+        if self.inline_code.is_some() {
+            if tag == "code" && is_closing {
+                self.flush_inline_code();
+            }
+            return;
+        }
+
         // リンク内のブロック要素（カード型リンクの見出しや段落）を Markdown 記法にすると
         // リンクテキストに `#` や改行が入り `[...](...)` が壊れるため、語の区切りだけ残す
         if self.in_link() && is_block_like(tag) {
@@ -189,27 +228,40 @@ impl HtmlToMarkdown {
             ("em" | "i", _) => self.push_str("*"),
             // pre 内の code はフェンスで囲まれているのでバッククォートを足さない
             ("code", _) if self.pre_depth > 0 => {}
-            ("code", _) => self.push_str("`"),
+            ("code", false) => {
+                // 本文は閉じタグまで溜め、内容にバッククォートが含まれていても壊れない
+                // 長さの区切り文字を閉じるときに決める
+                self.flush_inline_code();
+                self.inline_code = Some(String::new());
+            }
+            ("code", true) if self.pre_depth == 0 => self.flush_inline_code(),
 
             ("pre", false) => {
-                self.ensure_line_break();
-                self.push_str("\n```\n");
+                // 中身を溜めてから、内容（デコード済み）に現れる最長のバッククォート連続より
+                // 長いフェンスで囲む。生の HTML から測ると `&#96;` を見落とし、script/style の
+                // 中身まで数えて不要に長いフェンスを作ってしまう
+                self.flush_inline_code();
                 self.pre_depth += 1;
+                self.pre_buf = Some(String::new());
             }
             ("pre", true) => {
                 self.pre_depth = self.pre_depth.saturating_sub(1);
-                if !self.buf().ends_with('\n') {
-                    self.push_str("\n");
-                }
-                self.push_str("```\n\n");
+                self.flush_pre();
             }
 
             ("blockquote", false) => {
                 self.ensure_line_break();
-                self.frames.push(Frame::Quote(String::new()));
+                // 極端な入れ子ではバッファのコピー（quote_lines）が二乗になるため上限を設ける
+                if self.frames.len() >= MAX_FRAME_DEPTH {
+                    self.suppressed_quotes += 1;
+                } else {
+                    self.frames.push(Frame::Quote(String::new()));
+                }
             }
             ("blockquote", true) => {
-                if self.frames.iter().any(|f| matches!(f, Frame::Quote(_))) {
+                if self.suppressed_quotes > 0 {
+                    self.suppressed_quotes -= 1;
+                } else if self.frames.iter().any(|f| matches!(f, Frame::Quote(_))) {
                     while !matches!(self.frames.last(), Some(Frame::Quote(_))) {
                         self.close_frame();
                     }
@@ -268,13 +320,20 @@ impl HtmlToMarkdown {
                     Ok(u) if !raw_href.is_empty() && is_navigable_url(&u) => u.to_string(),
                     _ => String::new(),
                 };
-                self.frames.push(Frame::Link {
-                    href,
-                    text: String::new(),
-                });
+                if self.frames.len() >= MAX_FRAME_DEPTH {
+                    // 入れ子が上限に達したらリンク化せず、テキストとして通す
+                    self.suppressed_links += 1;
+                } else {
+                    self.frames.push(Frame::Link {
+                        href,
+                        text: String::new(),
+                    });
+                }
             }
             ("a", true) if self.include_links => {
-                if matches!(self.frames.last(), Some(Frame::Link { .. })) {
+                if self.suppressed_links > 0 {
+                    self.suppressed_links -= 1;
+                } else if matches!(self.frames.last(), Some(Frame::Link { .. })) {
                     self.close_frame();
                 }
             }
@@ -334,8 +393,16 @@ impl HtmlToMarkdown {
     }
 
     fn push_text(&mut self, text: &str) {
+        // インラインコードは内容をそのまま溜める（空白を畳むとコードが変わる）
+        if let Some(buf) = self.inline_code.as_mut() {
+            buf.push_str(text);
+            return;
+        }
         if self.pre_depth > 0 {
-            self.push_str(text);
+            match self.pre_buf.as_mut() {
+                Some(buf) => buf.push_str(text),
+                None => self.push_str(text),
+            }
             return;
         }
         // HTML の空白の扱いに合わせて畳む。改行を残すと引用・リスト内で行が記法の外へはみ出す
@@ -349,6 +416,46 @@ impl HtmlToMarkdown {
         buf.push_str(text);
     }
 
+    /// 溜めていたインラインコードを、内容に現れる最長のバッククォート連続より長い区切りで囲む。
+    /// 単一のバッククォートで囲むと、内容に `` ` `` が含まれる場合にコードがそこで終わってしまう
+    fn flush_inline_code(&mut self) {
+        let Some(content) = self.inline_code.take() else {
+            return;
+        };
+        if content.is_empty() {
+            return;
+        }
+        let delim_len = longest_backtick_run(&content).saturating_add(1).max(1);
+        let delim = "`".repeat(delim_len);
+        // 内容がバッククォートで始まる/終わる場合は、区切りと内容が連結しないよう空白で挟む
+        let pad = if content.starts_with('`') || content.ends_with('`') {
+            " "
+        } else {
+            ""
+        };
+        let code = format!("{delim}{pad}{content}{pad}{delim}");
+        self.push_str(&code);
+    }
+
+    /// 溜めていた `<pre>` の本文を、内容に応じた長さのフェンスで囲んで出力する。
+    /// 閉じタグが来なかった場合も呼ぶ（本文を捨てない）
+    fn flush_pre(&mut self) {
+        let Some(content) = self.pre_buf.take() else {
+            return;
+        };
+        if content.is_empty() {
+            return;
+        }
+        let content = if content.ends_with('\n') {
+            content
+        } else {
+            format!("{content}\n")
+        };
+        let fence = "`".repeat(longest_backtick_run(&content).saturating_add(1).max(3));
+        self.ensure_line_break();
+        self.push_str(&format!("\n{fence}\n{content}{fence}\n\n"));
+    }
+
     /// 現在行に内容があれば改行する。空行やリスト記号だけの行では改行しない
     /// （`<li><p>` で記号と本文が別の行に分かれるのを防ぐ）
     fn ensure_line_break(&mut self) {
@@ -359,6 +466,25 @@ impl HtmlToMarkdown {
         }
         self.push_str("\n");
     }
+}
+
+/// ネストした frame（引用・リンク）の上限。超えた分は記法にせず本文だけ残す。
+/// 引用は閉じるたびに内側の全行をコピーするため、深さを制限しないと入力サイズの二乗になる
+const MAX_FRAME_DEPTH: usize = 512;
+
+/// 文字列中で最も長く連続するバッククォートの長さ
+fn longest_backtick_run(s: &str) -> usize {
+    let mut longest = 0;
+    let mut current = 0;
+    for c in s.chars() {
+        if c == '`' {
+            current += 1;
+            longest = longest.max(current);
+        } else {
+            current = 0;
+        }
+    }
+    longest
 }
 
 /// リンク内で Markdown 記法に変換しないブロック要素
@@ -418,8 +544,9 @@ fn quote_lines(content: &str) -> String {
 }
 
 /// リンクテキストを `[...]` の中に置けるようにする。
-/// `]` や改行がそのままだとリンク記法が途中で閉じたり段落が分かれたりする
-fn escape_link_text(text: &str) -> String {
+/// `]` や改行がそのままだとリンク記法が途中で閉じたり段落が分かれたりする。
+/// RSS・検索結果の Markdown 生成からも使う
+pub(crate) fn escape_link_text(text: &str) -> String {
     let collapsed = collapse_whitespace(text);
     let mut out = String::with_capacity(collapsed.len());
     for c in collapsed.trim().chars() {
@@ -429,54 +556,6 @@ fn escape_link_text(text: &str) -> String {
         out.push(c);
     }
     out
-}
-
-fn parse_tag(inner: &str) -> (String, &str, bool, bool) {
-    let is_self_closing = inner.ends_with('/');
-    let trimmed = if is_self_closing {
-        &inner[..inner.len() - 1]
-    } else {
-        inner
-    };
-    let is_closing = trimmed.starts_with('/');
-    let body = if is_closing { &trimmed[1..] } else { trimmed };
-    let body = body.trim();
-
-    let (tag_name, attrs) = body
-        .split_once(|c: char| c.is_whitespace())
-        .unwrap_or((body, ""));
-    (
-        tag_name.to_lowercase(),
-        attrs.trim(),
-        is_closing,
-        is_self_closing,
-    )
-}
-
-fn extract_attr(attrs: &str, name: &str) -> Option<String> {
-    // href="..." または href='...' の両形式に対応
-    for quote in &['"', '\''] {
-        let search = format!("{}={}", name, quote);
-        if let Some(start_idx) = attrs.find(&search) {
-            let value_start = start_idx + search.len();
-            if let Some(end_offset) = attrs[value_start..].find(*quote) {
-                // readability が属性値を html_escape して出力するため、ここで対になるデコードをしないと
-                // href の `&` が `&amp;` のまま URL になる
-                return Some(html_decode(&attrs[value_start..value_start + end_offset]));
-            }
-        }
-    }
-    None
-}
-
-/// `&amp;` は最後に置換する。先に置換すると `&amp;lt;`（元テキストの文字列 `&lt;`）が `<` まで二重にデコードされる
-fn html_decode(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
 }
 
 fn normalize_blank_lines(s: &str) -> String {
@@ -502,6 +581,7 @@ fn normalize_blank_lines(s: &str) -> String {
 mod tests {
     use super::*;
     use crate::document::{ExtractedLink, PageMetadata};
+    use crate::Block;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -628,5 +708,93 @@ mod tests {
         let md = body_md(r#"<p><a href="javascript:alert(1)">click</a></p>"#);
         assert!(!md.contains("javascript:"), "{md}");
         assert!(md.contains("click"), "{md}");
+    }
+
+    /// script / style の中身を本文として出力しない（自己終了形でも以降を捨てない）
+    #[test]
+    fn test_script_and_style_content_is_not_emitted() {
+        let md = body_md("<p>before</p><script>alert(1)</script><style>.x{}</style><p>after</p>");
+        assert!(!md.contains("alert(1)"), "{md}");
+        assert!(!md.contains(".x{}"), "{md}");
+        assert!(md.contains("before") && md.contains("after"), "{md}");
+
+        // 自己終了形の後ろの本文は残る
+        let md = body_md(r#"<p>a</p><script src="x.js"/><p>b</p>"#);
+        assert!(md.contains("b"), "{md}");
+    }
+
+    /// コードブロックの本文に ``` が含まれてもフェンスが途中で閉じない
+    #[test]
+    fn test_code_fence_adapts_to_content_backticks() {
+        let md = body_md("<pre><code>line1\n```\nline2</code></pre>");
+        assert!(md.contains("````"), "フェンスを長くしていない: {md}");
+        // 出力を再度 Markdown として解釈しても、コードブロックが 1 つに収まる
+        let page =
+            crate::parse_markdown_to_ast(&md, &url::Url::parse("https://example.com/").unwrap());
+        let code_blocks: Vec<&String> = page
+            .doc
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::CodeBlock { content, .. } => Some(content),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(code_blocks.len(), 1, "{md}");
+        assert!(code_blocks[0].contains("```"), "{md}");
+        assert!(code_blocks[0].contains("line2"), "{md}");
+    }
+
+    /// インラインコードにバッククォートが含まれてもコードが途切れない
+    #[test]
+    fn test_inline_code_with_backtick_uses_longer_delimiter() {
+        let md = body_md("<p>use <code>a`b</code> here</p>");
+        let page =
+            crate::parse_markdown_to_ast(&md, &url::Url::parse("https://example.com/").unwrap());
+        let text = format!("{:?}", page.doc.blocks);
+        assert!(text.contains("a`b"), "{md} / {text}");
+    }
+
+    /// 深い引用の入れ子でも処理が終わり、内容も失われない
+    #[test]
+    fn test_deeply_nested_blockquotes_terminate() {
+        let depth = 600;
+        let mut html = "<p>core</p>".to_owned();
+        for _ in 0..depth {
+            html = format!("<blockquote>{html}</blockquote>");
+        }
+        let md = body_md(&html);
+        assert!(md.contains("core"), "{md}");
+    }
+
+    /// 閉じられていない `<code>` の内容を捨てない（本文の一部が消える回帰の防止）
+    #[test]
+    fn test_unclosed_inline_code_keeps_its_text() {
+        let md = body_md("<p>before <code>unclosed</p>");
+        assert!(md.contains("before"), "{md}");
+        assert!(md.contains("unclosed"), "{md}");
+    }
+
+    /// フェンス長はデコード後の内容から測る（`&#96;` をバッククォートとして数える）
+    #[test]
+    fn test_fence_length_counts_decoded_backticks() {
+        let md = body_md("<pre><code>&#96;&#96;&#96;x</code></pre>");
+        assert!(md.contains("````"), "フェンスが短すぎる: {md}");
+        assert!(!md.contains("```\nx"), "3 連で閉じている: {md}");
+    }
+
+    /// 閉じられていない `<pre>` の本文も捨てない
+    #[test]
+    fn test_unclosed_pre_keeps_content() {
+        let md = body_md("<p>intro</p><pre>code here");
+        assert!(md.contains("code here"), "{md}");
+    }
+
+    /// インラインコード内の装飾タグがコードスパンの外へ出ない
+    #[test]
+    fn test_markup_inside_inline_code_stays_inside() {
+        let md = body_md("<p><code>a<i>b</i></code></p>");
+        assert!(md.contains("`ab`"), "{md}");
+        assert!(!md.contains("`a*b`"), "{md}");
     }
 }

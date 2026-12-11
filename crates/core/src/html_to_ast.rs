@@ -27,9 +27,11 @@ struct Parser {
     // インライン収集
     current_inlines: Vec<Inline>,
     current_text: String,
-    // インラインフォーマット
-    bold: bool,
-    italic: bool,
+    // インラインフォーマット。
+    // bool ではなく深さで持つ。<b><b>a</b>b</b> のように入れ子が閉じたとき、
+    // 内側の終了で外側の装飾まで解除しないようにするため
+    bold_depth: usize,
+    italic_depth: usize,
     in_inline_code: bool,
     // リンク: (href, accumulated_text)
     link_stack: Vec<(String, String)>,
@@ -59,8 +61,8 @@ impl Parser {
             in_list_item: false,
             current_inlines: Vec::new(),
             current_text: String::new(),
-            bold: false,
-            italic: false,
+            bold_depth: 0,
+            italic_depth: 0,
             in_inline_code: false,
             link_stack: Vec::new(),
             skip_tag: None,
@@ -77,7 +79,7 @@ impl Parser {
         while pos < html.len() {
             let is_lt = bytes[pos] == b'<';
             if is_lt && is_tag_start(bytes.get(pos + 1)) {
-                let Some(close_offset) = html[pos..].find('>') else {
+                let Some(close_offset) = find_tag_end(&html[pos..]) else {
                     // 閉じる `>` がないので以降はタグではない。テキストとして読んで終える
                     self.handle_text(&html_decode(&html[pos..]));
                     break;
@@ -107,17 +109,19 @@ impl Parser {
         }
     }
 
-    fn handle_open_tag(&mut self, tag: &str, attrs: &str, _is_self_closing: bool) {
+    fn handle_open_tag(&mut self, tag: &str, attrs: &str, is_self_closing: bool) {
         // スキップ中は深さ管理のみ
         if let Some(ref skip) = self.skip_tag.clone() {
-            if tag == skip {
+            if tag == skip && !is_self_closing {
                 self.skip_depth += 1;
             }
             return;
         }
 
         match tag {
-            "script" | "style" | "noscript" => {
+            // 自己終了形（`<script/>`）は中身が続かないため、スキップ状態に入らない。
+            // 入ってしまうと以降の文書全体を `</script>` が来るまで捨ててしまう
+            "script" | "style" | "noscript" if !is_self_closing => {
                 self.skip_tag = Some(tag.to_owned());
                 self.skip_depth = 1;
             }
@@ -230,11 +234,11 @@ impl Parser {
             }
             "strong" | "b" => {
                 self.flush_text();
-                self.bold = true;
+                self.bold_depth += 1;
             }
             "em" | "i" => {
                 self.flush_text();
-                self.italic = true;
+                self.italic_depth += 1;
             }
             "a" => {
                 self.flush_text();
@@ -318,11 +322,11 @@ impl Parser {
             }
             "strong" | "b" => {
                 self.flush_text();
-                self.bold = false;
+                self.bold_depth = self.bold_depth.saturating_sub(1);
             }
             "em" | "i" => {
                 self.flush_text();
-                self.italic = false;
+                self.italic_depth = self.italic_depth.saturating_sub(1);
             }
             "a" => {
                 self.flush_text();
@@ -393,7 +397,7 @@ impl Parser {
         if text.is_empty() {
             return;
         }
-        let inline = match (self.bold, self.italic) {
+        let inline = match (self.bold_depth > 0, self.italic_depth > 0) {
             (true, true) => Inline::BoldItalic(text),
             (true, false) => Inline::Bold(text),
             (false, true) => Inline::Italic(text),
@@ -509,7 +513,7 @@ pub(crate) fn collapse_whitespace(s: &str) -> String {
     out
 }
 
-fn parse_tag_inner(inner: &str) -> (String, &str, bool, bool) {
+pub(crate) fn parse_tag_inner(inner: &str) -> (String, &str, bool, bool) {
     let is_self_closing = inner.ends_with('/');
     let trimmed = if is_self_closing {
         &inner[..inner.len() - 1]
@@ -529,29 +533,159 @@ fn parse_tag_inner(inner: &str) -> (String, &str, bool, bool) {
     )
 }
 
-fn extract_attr(attrs: &str, name: &str) -> Option<String> {
-    for quote in &['"', '\''] {
-        let search = format!("{}={}", name, quote);
-        if let Some(start_idx) = attrs.find(&search) {
-            let value_start = start_idx + search.len();
-            if let Some(end_offset) = attrs[value_start..].find(*quote) {
-                // readability が属性値を html_escape して出力するため、ここで対になるデコードをしないと
-                // href の `&` が `&amp;` のまま URL になる
-                return Some(html_decode(&attrs[value_start..value_start + end_offset]));
+/// `<` で始まる文字列から、タグを終える `>` のバイト位置を返す。
+///
+/// 引用符の中の `>` はタグ終端ではない（`<a title="a > b" href="/x">`）。
+/// 引用符を考慮せず最初の `>` で切ると、属性の途中でタグが終わったものとして扱ってしまう。
+/// なお HTML では非引用の属性値に `'` / `"` が現れうる（`<img src=/it's.png>`）ため、
+/// 値の開始（直前の非空白文字が `=`）の引用符だけを引用状態に入れる。
+pub(crate) fn find_tag_end(s: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    let mut after_equals = false;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
             }
+        } else if matches!(b, b'"' | b'\'') && after_equals {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        if !b.is_ascii_whitespace() {
+            after_equals = b == b'=';
         }
     }
     None
 }
 
-/// `&amp;` は最後に置換する。先に置換すると `&amp;lt;`（元テキストの文字列 `&lt;`）が `<` まで二重にデコードされる
-fn html_decode(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
+/// 属性文字列から指定名の値を取り出す（名前は大文字小文字を区別しない）。
+///
+/// 部分文字列検索では `data-href="evil" href="/real"` の `data-href` を拾ったり、
+/// `HREF` や `href = "/x"`（`=` の前後に空白）を見落とすため、属性名と値を順に読む。
+pub(crate) fn extract_attr(attrs: &str, name: &str) -> Option<String> {
+    let bytes = attrs.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        let attr_name = &attrs[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let value = if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let value_start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                let value = &attrs[value_start..i];
+                if i < bytes.len() {
+                    i += 1; // 閉じ引用符
+                }
+                value
+            } else {
+                let value_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                &attrs[value_start..i]
+            }
+        } else {
+            ""
+        };
+        if attr_name.eq_ignore_ascii_case(name) {
+            return Some(html_decode(value));
+        }
+        if attr_name.is_empty() && value.is_empty() {
+            // 想定外の形（対応していない記号など）で進まないときの無限ループを防ぐ
+            i += 1;
+        }
+    }
+    None
+}
+
+/// HTML の文字参照を解決する。
+///
+/// 数値文字参照（`&#169;` / `&#xA9;`）と主要な名前付き参照に対応する。
+/// `&amp;` は参照の走査で解決するため `&amp;lt;`（元テキストの文字列 `&lt;`）が
+/// 二重に `<` へデコードされることはない。
+pub(crate) fn html_decode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let entity = &rest[pos..];
+        match decode_entity(entity) {
+            Some((decoded, consumed)) => {
+                out.push(decoded);
+                rest = &entity[consumed..];
+            }
+            None => {
+                out.push('&');
+                rest = &entity[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `&...;` を 1 つ解決する。戻り値は（文字, 消費バイト数）。未知の参照は None。
+fn decode_entity(s: &str) -> Option<(char, usize)> {
+    // `;` は名前部分（`&` を除いて最大 12 バイト）の中だけを探す。
+    // 残り全体から探すと、`&` が密で `;` が無い入力（クエリ文字列の連結など）で走査が二乗になる
+    let window = &s.as_bytes()[..s.len().min(13)];
+    let end = window.iter().position(|&b| b == b';')?;
+    // `&` を除いた名前部分。極端に長いものは参照ではない
+    if end == 0 || end > 12 {
+        return None;
+    }
+    let name = &s[1..end];
+    let decoded = if let Some(num) = name.strip_prefix('#') {
+        let value = match num.strip_prefix(['x', 'X']) {
+            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+            None => num.parse::<u32>().ok()?,
+        };
+        char::from_u32(value).unwrap_or('\u{fffd}')
+    } else {
+        match name {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            // 表示幅の計算が崩れないよう、非改行空白は通常の空白として扱う（従来の挙動）
+            "nbsp" => ' ',
+            "copy" => '©',
+            "reg" => '®',
+            "mdash" => '—',
+            "ndash" => '–',
+            "hellip" => '…',
+            "laquo" => '«',
+            "raquo" => '»',
+            _ => return None,
+        }
+    };
+    Some((decoded, end + 1))
 }
 
 #[cfg(test)]
@@ -649,5 +783,107 @@ mod tests {
             .collect();
         assert_eq!(hrefs, ["mailto:a@example.com"]);
         assert_eq!(plain(inlines), "js data mail");
+    }
+
+    /// 属性は名前を区切って読む。`data-href` を `href` と誤認せず、大文字・空白入り・
+    /// 引用符内の `>` も正しく扱う
+    #[test]
+    fn test_attribute_scanner_handles_variants() {
+        // data-href を拾わない
+        let doc = parse_html_to_ast(
+            r#"<p><a data-href="https://evil.example" href="/real">x</a></p>"#,
+            &base(),
+        );
+        let Block::Paragraph(inlines) = &doc.blocks[0] else {
+            panic!("{:?}", doc.blocks);
+        };
+        assert!(
+            matches!(&inlines[0], Inline::Link { href, .. } if href == "https://example.com/real"),
+            "{inlines:?}"
+        );
+
+        // 大文字・`=` 前後の空白・引用符なし
+        for html in [
+            r#"<p><a HREF="/upper">x</a></p>"#,
+            r#"<p><a href = "/spaced">x</a></p>"#,
+            r#"<p><a href=/bare>x</a></p>"#,
+        ] {
+            let doc = parse_html_to_ast(html, &base());
+            let Block::Paragraph(inlines) = &doc.blocks[0] else {
+                panic!("{html}: {:?}", doc.blocks);
+            };
+            assert!(
+                matches!(&inlines[0], Inline::Link { .. }),
+                "{html}: {inlines:?}"
+            );
+        }
+
+        // 引用符の中の `>` はタグ終端ではない
+        let doc = parse_html_to_ast(r#"<p><a title="a > b" href="/x">x</a></p>"#, &base());
+        let Block::Paragraph(inlines) = &doc.blocks[0] else {
+            panic!("{:?}", doc.blocks);
+        };
+        assert!(
+            matches!(&inlines[0], Inline::Link { href, .. } if href == "https://example.com/x"),
+            "{inlines:?}"
+        );
+    }
+
+    /// 自己終了形の `<script/>` で以降の本文を捨てない
+    #[test]
+    fn test_self_closing_script_does_not_swallow_document() {
+        let doc = parse_html_to_ast(r#"<body><script src="a.js"/><p>Hello</p></body>"#, &base());
+        assert!(
+            block_texts(&doc).iter().any(|t| t == "Hello"),
+            "{:?}",
+            doc.blocks
+        );
+    }
+
+    /// 入れ子の装飾が内側の終了で外側まで解除されない
+    #[test]
+    fn test_nested_bold_close_keeps_outer_bold() {
+        let doc = parse_html_to_ast("<body><p><b>a<b>b</b>c</b></p></body>", &base());
+        let Block::Paragraph(inlines) = &doc.blocks[0] else {
+            panic!("{:?}", doc.blocks);
+        };
+        assert!(
+            matches!(&inlines[..], [Inline::Bold(a), Inline::Bold(b), Inline::Bold(c)]
+                if a == "a" && b == "b" && c == "c"),
+            "{inlines:?}"
+        );
+    }
+
+    /// 数値文字参照と主要な名前付き参照を解決する。`&amp;lt;` は二重デコードしない
+    #[test]
+    fn test_html_decode_supports_numeric_and_named_entities() {
+        assert_eq!(html_decode("&copy; &#169; &#xA9; &mdash;"), "© © © —");
+        assert_eq!(html_decode("a&amp;lt;b"), "a&lt;b");
+        assert_eq!(html_decode("&unknown; &"), "&unknown; &");
+    }
+
+    /// 非引用属性値の中の引用符（`src=/it's.png`）でタグを見失わない
+    #[test]
+    fn test_apostrophe_in_unquoted_attribute_does_not_swallow_tag() {
+        let doc = parse_html_to_ast(
+            "<html><body><img src=/it's.png><p>After</p></body></html>",
+            &base(),
+        );
+        assert!(
+            block_texts(&doc).iter().any(|t| t == "After"),
+            "{:?}",
+            doc.blocks
+        );
+    }
+
+    /// `&` が密で `;` が無い入力でも走査が二乗にならないこと
+    #[test]
+    fn test_dense_ampersands_complete_quickly() {
+        let text = "&".repeat(200_000);
+        let start = std::time::Instant::now();
+        let decoded = html_decode(&text);
+        assert_eq!(decoded, text);
+        // 二乗だと数十秒かかる。余裕を見て 5 秒で判定する
+        assert!(start.elapsed().as_secs_f64() < 5.0, "{:?}", start.elapsed());
     }
 }

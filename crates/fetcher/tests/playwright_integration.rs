@@ -138,7 +138,13 @@ async fn test_playwright_fetches_js_rendered_content() {
     let _daemon = start_daemon(&socket_path).await;
 
     let url = format!("http://127.0.0.1:{}/", port).parse().unwrap();
-    let result = stillo_fetcher::spa::playwright::fetch_via_playwright(&socket_path, &url).await;
+    // テスト対象はローカルのテストサーバー（127.0.0.1）なので宛先検査は無効にする
+    let result = stillo_fetcher::spa::playwright::fetch_via_playwright(
+        &socket_path,
+        &url,
+        stillo_fetcher::DerivedGuard::Allow,
+    )
+    .await;
 
     // ソケット削除
     let _ = std::fs::remove_file(&socket_path);
@@ -165,7 +171,12 @@ async fn test_playwright_returns_error_for_unreachable_url() {
 
     // 存在しないポートへのリクエスト
     let url = "http://127.0.0.1:1/".parse().unwrap();
-    let result = stillo_fetcher::spa::playwright::fetch_via_playwright(&socket_path, &url).await;
+    let result = stillo_fetcher::spa::playwright::fetch_via_playwright(
+        &socket_path,
+        &url,
+        stillo_fetcher::DerivedGuard::Allow,
+    )
+    .await;
 
     let _ = std::fs::remove_file(&socket_path);
 
@@ -176,7 +187,12 @@ async fn test_playwright_returns_error_for_unreachable_url() {
 async fn test_playwright_error_when_daemon_not_running() {
     let socket_path = PathBuf::from("/tmp/stillo-playwright-nonexistent.sock");
     let url = "https://example.com".parse().unwrap();
-    let result = stillo_fetcher::spa::playwright::fetch_via_playwright(&socket_path, &url).await;
+    let result = stillo_fetcher::spa::playwright::fetch_via_playwright(
+        &socket_path,
+        &url,
+        stillo_fetcher::DerivedGuard::Allow,
+    )
+    .await;
 
     assert!(result.is_err(), "デーモン未起動時はエラーになるべきです");
 }

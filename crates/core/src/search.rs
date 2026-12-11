@@ -19,30 +19,40 @@ pub struct SearchResult {
     pub display_url: String,
 }
 
+/// マーカー検査に使う先頭バイト数。チャレンジページは小さく、マーカーは冒頭の `<head>`/`<body>` 付近にある。
+/// 検索 API の JSON は数 MB になりうるため、全文を小文字化して複製しないよう上限を設ける
+const BLOCK_MARKER_SCAN_BYTES: usize = 64 * 1024;
+
 /// HTTPレスポンスが検索結果ではなくボットブロック/チャレンジページかを判定する。
 ///
 /// 「ブロックされた」を「結果0件」と区別するのが目的。
 /// DDG の anomaly ページ（HTTP 202 + challenge-form）、Cloudflare /
 /// Anubis 系のチャレンジ画面をマーカーで検出する。
+/// マーカーは大文字小文字・引用符の種類を区別せずに照合する。上流が属性を `'` で囲む・タグを
+/// 大文字にする程度の変更でブロックを見逃すと、「結果 0 件」として次のバックエンドへ落ちなくなるため。
 pub fn detect_blocked_page(status: u16, html: &str) -> bool {
     // 202 は検索レスポンスとして異常（DDG が anomaly 時に返す）。
     // 403/429 は明示的な拒否・レート制限。
     if matches!(status, 202 | 403 | 429) {
         return true;
     }
+    // 文字境界で切る（途中で切ると &str のスライスが panic する）
+    let mut end = html.len().min(BLOCK_MARKER_SCAN_BYTES);
+    while !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    // 引用符は `"` に揃えて照合する
+    let head = html[..end].to_lowercase().replace('\'', "\"");
     // DDG anomaly ページ固有のマーカー
-    if html.contains("id=\"anomaly-modal\"") || html.contains("id=\"challenge-form\"") {
+    if head.contains("id=\"anomaly-modal\"") || head.contains("id=\"challenge-form\"") {
         return true;
     }
-    // Anubis（"Making sure you're not a bot"）/ Cloudflare / 汎用キャプチャ
-    if html.contains("Making sure you&#39;re not a bot")
-        || html.contains("Making sure you're not a bot")
-        || html.contains("<title>Just a moment")
-        || html.contains("<title>Captcha</title>")
-    {
-        return true;
-    }
-    false
+    // Anubis（"Making sure you're not a bot"）/ Cloudflare / 汎用キャプチャ。
+    // 上で `'` を `"` に揃えているので、HTML エンティティ表記（`&#39;`）も同じ `"` に揃えて照合する
+    let head = head.replace("&#39;", "\"");
+    head.contains("making sure you\"re not a bot")
+        || head.contains("<title>just a moment")
+        || head.contains("<title>captcha</title>")
 }
 
 /// DDG の HTML をパースできなかったことを表すエラー。
@@ -153,6 +163,7 @@ fn group_ddg_results(root: &Handle) -> Vec<SearchResult> {
                 display_url: g.display_url.unwrap_or_default(),
             })
         })
+        .take(MAX_RENDERED_RESULTS)
         .collect()
 }
 
@@ -160,7 +171,7 @@ fn group_ddg_results(root: &Handle) -> Vec<SearchResult> {
 /// JSON として不正・results キー欠如なら None（バックエンド失敗として扱う）。
 pub fn parse_searxng_results(json_text: &str) -> Option<Vec<SearchResult>> {
     let v: serde_json::Value = serde_json::from_str(json_text).ok()?;
-    let arr = v.get("results").and_then(|r| r.as_array())?.clone();
+    let arr = v.get("results").and_then(|r| r.as_array())?;
     let out: Vec<SearchResult> = arr
         .iter()
         .filter_map(|r| {
@@ -186,6 +197,8 @@ pub fn parse_searxng_results(json_text: &str) -> Option<Vec<SearchResult>> {
                 display_url,
             })
         })
+        // 有効な結果が上限に達した時点で打ち切る（巨大なレスポンスを全件走査しない）
+        .take(MAX_RENDERED_RESULTS)
         .collect();
     Some(out)
 }
@@ -219,10 +232,7 @@ pub fn searxng_unresponsive_engines(json_text: &str) -> Vec<String> {
 /// Brave Search API（/res/v1/web/search）レスポンスをパースする。
 pub fn parse_brave_results(json_text: &str) -> Option<Vec<SearchResult>> {
     let v: serde_json::Value = serde_json::from_str(json_text).ok()?;
-    let arr = v
-        .pointer("/web/results")
-        .and_then(|r| r.as_array())?
-        .clone();
+    let arr = v.pointer("/web/results").and_then(|r| r.as_array())?;
     let out: Vec<SearchResult> = arr
         .iter()
         .filter_map(|r| {
@@ -248,26 +258,50 @@ pub fn parse_brave_results(json_text: &str) -> Option<Vec<SearchResult>> {
                 display_url,
             })
         })
+        .take(MAX_RENDERED_RESULTS)
         .collect();
     Some(out)
 }
 
+/// Markdown に載せる検索結果の最大件数。バックエンドが数千件返しても、MCP 経由で
+/// クライアントのコンテキストを占有しないようにする
+pub const MAX_RENDERED_RESULTS: usize = 100;
+
 /// 検索結果をMarkdownに整形する（MCP markdown形式・TUI表示共用）。
+///
+/// タイトル・スニペット・表示 URL は外部サイトが決める文字列で、MCP 経路では端末表示用の
+/// サニタイズを通らない。制御文字を落とし、改行を空白に畳んで、`\n## fake` のような
+/// 行頭の構文を作らせない。タイトルは `[`/`]` もエスケープする。
 pub fn render_results_markdown(query: &str, results: &[SearchResult]) -> String {
-    let mut md = format!("# Search: {}\n\n", query);
-    for (i, r) in results.iter().enumerate() {
-        md.push_str(&format!("## {}. {}\n", i + 1, r.title));
-        md.push_str(&format!("*{}*\n\n", r.display_url));
-        if !r.snippet.is_empty() {
-            md.push_str(&format!("{}\n\n", r.snippet));
+    let mut md = format!("# Search: {}\n\n", single_line(query));
+    for (i, r) in results.iter().take(MAX_RENDERED_RESULTS).enumerate() {
+        md.push_str(&format!(
+            "## {}. {}\n",
+            i + 1,
+            crate::markdown::escape_link_text(&crate::sanitize::strip_control_chars(&r.title))
+        ));
+        md.push_str(&format!("*{}*\n\n", single_line(&r.display_url)));
+        let snippet = single_line(&r.snippet);
+        if !snippet.is_empty() {
+            md.push_str(&format!("{}\n\n", snippet));
         }
         md.push_str(&format!("<{}>\n\n---\n\n", r.url));
     }
     md
 }
 
+/// 制御文字を除き、連続する空白（改行を含む）を 1 つの空白に畳んで前後を落とす。
+fn single_line(s: &str) -> String {
+    crate::html_to_ast::collapse_whitespace(&crate::sanitize::strip_control_chars(s))
+        .trim()
+        .to_owned()
+}
+
 /// `duckduckgo.com/l/?uddg=<encoded_url>` のリダイレクト URL を実際の URL に解決する。
-/// DDG 以外の URL はそのまま返す。
+///
+/// DDG 以外の URL はそのまま返す。`uddg` が解釈できない場合、または解決先が
+/// [`is_navigable_url`] を満たさない（`javascript:` 等）場合も、元の URL をそのまま返す。
+/// 呼び出し側が解決後の検査を忘れても、ナビゲート不可な URL が出てこないようにするため
 pub fn resolve_ddg_redirect(url: Url) -> Url {
     if url.host_str() != Some("duckduckgo.com") || url.path() != "/l/" {
         return url;
@@ -275,6 +309,7 @@ pub fn resolve_ddg_redirect(url: Url) -> Url {
     url.query_pairs()
         .find(|(k, _)| k == "uddg")
         .and_then(|(_, v)| v.parse::<Url>().ok())
+        .filter(is_navigable_url)
         .unwrap_or(url)
 }
 
@@ -561,5 +596,105 @@ mod tests {
 
         let plain = Url::parse("https://example.com/page").unwrap();
         assert_eq!(resolve_ddg_redirect(plain.clone()), plain);
+    }
+
+    /// 解決先が `javascript:` 等なら、解決せず元のラッパー URL を返す（検査漏れの呼び出し側を守る）
+    #[test]
+    fn test_resolve_ddg_redirect_never_yields_non_navigable_scheme() {
+        for target in [
+            "javascript%3Aalert(1)",
+            "data%3Atext%2Fhtml%2Cx",
+            "file%3A%2F%2F%2Fetc%2Fpasswd",
+        ] {
+            let ddg = Url::parse(&format!("https://duckduckgo.com/l/?uddg={target}")).unwrap();
+            let resolved = resolve_ddg_redirect(ddg.clone());
+            assert_eq!(resolved, ddg, "{target}");
+            assert!(is_navigable_url(&resolved), "{target}");
+        }
+    }
+
+    /// 外部サイトが決める文字列に制御文字や改行があっても、Markdown の構造を壊さない
+    #[test]
+    fn test_render_results_markdown_neutralizes_remote_text() {
+        let results = vec![SearchResult {
+            title: "evil\u{9b}31m\n\n## fake heading".to_owned(),
+            url: Url::parse("https://example.com/").unwrap(),
+            snippet: "line1\n\n---\n[click](https://evil.example)\u{202e}".to_owned(),
+            display_url: "ex\nample.com".to_owned(),
+        }];
+        let md = render_results_markdown("q\n# injected", &results);
+        assert!(!md.contains('\u{9b}') && !md.contains('\u{202e}'), "{md:?}");
+        // 改行を畳むので、偽の見出し・区切り線が行頭に現れない
+        let heading_lines: Vec<&str> = md.lines().filter(|l| l.starts_with('#')).collect();
+        assert_eq!(
+            heading_lines,
+            ["# Search: q # injected", "## 1. evil31m ## fake heading"],
+            "{md:?}"
+        );
+        assert_eq!(
+            md.lines().filter(|l| *l == "---").count(),
+            1,
+            "区切り線は結果間の 1 本だけ: {md:?}"
+        );
+    }
+
+    #[test]
+    fn test_results_are_capped() {
+        let items: Vec<String> = (0..MAX_RENDERED_RESULTS + 50)
+            .map(|i| format!(r#"{{"title":"t{i}","url":"https://example.com/{i}","content":"c"}}"#))
+            .collect();
+        let json = format!(r#"{{"results":[{}]}}"#, items.join(","));
+        let parsed = parse_searxng_results(&json).unwrap();
+        assert_eq!(parsed.len(), MAX_RENDERED_RESULTS);
+        assert_eq!(parsed[0].title, "t0");
+        let brave = format!(
+            r#"{{"web":{{"results":[{}]}}}}"#,
+            items.join(",").replace("content", "description")
+        );
+        assert_eq!(
+            parse_brave_results(&brave).unwrap().len(),
+            MAX_RENDERED_RESULTS
+        );
+        // 手組みの大量結果でも描画は上限まで
+        let many: Vec<SearchResult> = (0..MAX_RENDERED_RESULTS + 5)
+            .map(|i| SearchResult {
+                title: format!("t{i}"),
+                url: Url::parse("https://example.com/").unwrap(),
+                snippet: String::new(),
+                display_url: String::new(),
+            })
+            .collect();
+        let md = render_results_markdown("q", &many);
+        assert_eq!(
+            md.matches("\n## ").count() + usize::from(md.starts_with("## ")),
+            MAX_RENDERED_RESULTS
+        );
+    }
+
+    /// 属性の引用符・大文字小文字・エンティティ表記の違いでブロックページを見逃さない
+    #[test]
+    fn test_detect_blocked_page_ignores_quote_and_case_variants() {
+        for html in [
+            r#"<div id="anomaly-modal">"#,
+            "<div id='anomaly-modal'>",
+            r#"<DIV ID="ANOMALY-MODAL">"#,
+            r#"<form id='challenge-form'>"#,
+            "<title>Just a moment...</title>",
+            "<TITLE>JUST A MOMENT</TITLE>",
+            "Making sure you&#39;re not a bot",
+            "MAKING SURE YOU'RE NOT A BOT",
+        ] {
+            assert!(detect_blocked_page(200, html), "{html}");
+        }
+        assert!(!detect_blocked_page(
+            200,
+            "<html><body>ordinary results</body></html>"
+        ));
+        // マーカーが走査範囲（先頭 64KiB）の外にあるなら見ない。多バイト文字の境界でも panic しない
+        let padded = format!(
+            "{}<div id=\"anomaly-modal\">",
+            "あ".repeat(BLOCK_MARKER_SCAN_BYTES)
+        );
+        assert!(!detect_blocked_page(200, &padded));
     }
 }

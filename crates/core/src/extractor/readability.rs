@@ -1,20 +1,24 @@
 use crate::document::{ExtractedContent, ExtractedLink, PageMetadata};
-use crate::sanitize::is_navigable_url;
+use crate::sanitize::{is_navigable_url, strip_control_chars};
+use crate::search::resolve_ddg_redirect;
 use chrono::{DateTime, Utc};
 use markup5ever_rcdom::{Handle, NodeData};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use url::Url;
 
+// `header` / `footer` は `NOISE_CLASS_PATTERNS` に入れない。タグ（<header> / <footer>）は NOISE_TAGS で
+// 扱い済みで、クラス名の構成要素としての `header` は `entry-header` / `post-header` のように
+// 本文側の見出しブロックにも付くため、記事内のタイトルごと消してしまう。
 const NOISE_TAGS: &[&str] = &[
     "nav", "header", "footer", "aside", "script", "style", "noscript", "iframe", "form",
 ];
 const NOISE_CLASS_PATTERNS: &[&str] = &[
-    "nav", "sidebar", "menu", "ad", "banner", "comment", "footer", "header", "widget",
+    "nav", "sidebar", "menu", "ad", "banner", "comment", "widget",
 ];
-const CONTENT_CLASS_PATTERNS: &[&str] = &[
-    "article", "content", "main", "post", "entry", "body", "text",
-];
+// `text` は Tailwind の `text-sm` / `text-base` のようなフォントサイズ指定にも現れ、
+// ほぼ全要素に内容スコアを加えて候補選択を歪めるため入れない。
+const CONTENT_CLASS_PATTERNS: &[&str] = &["article", "content", "main", "post", "entry", "body"];
 
 /// 複数の article のうち 1 件がテキスト総量のこの割合を超えたら、その 1 件を本文とみなす。
 /// 記事本文 + 小さな関連記事カードという構造で、共通の親まで広げてノイズを拾わないため。
@@ -25,7 +29,15 @@ pub struct ReadabilityExtractor {
 }
 
 impl ReadabilityExtractor {
-    pub fn extract(&self, root: &Handle, base_url: &Url) -> ExtractedContent {
+    /// ページ URL を基準に本文・メタデータ・リンクを抽出する。
+    ///
+    /// 相対 URL はブラウザ同様 `<base href>` を優先して解決する。ただし `ExtractedContent.url`
+    /// は取得したページ自身の URL のままにする（表示・履歴・再取得の基準になるため）。
+    pub fn extract(&self, root: &Handle, page_url: &Url) -> ExtractedContent {
+        // 直接 API を呼ぶ利用者が深さ制限なしでパースした DOM を渡しても、再帰走査で
+        // スタックを溢れさせないよう、ここでも打ち切る（`ContentExtractor` 経由なら冪等）
+        crate::extractor::truncate_deep_nodes(root, crate::extractor::MAX_DOM_DEPTH);
+        let base_url = &crate::extractor::document_base_url(root, page_url);
         let title = extract_title(root);
         let metadata = extract_metadata(root, base_url);
         let index = DomIndex::build(root);
@@ -43,10 +55,10 @@ impl ReadabilityExtractor {
 
         // 選択されたノードのコンテンツが極端に少ない場合は body 全体を試みる。
         // ニュース一覧など「全てがリンク」な構造ではスコアリングが個別カードを選びがちなため。
-        let (body_html, body_text, links) = if mt.trim().len() < 200 {
+        let (body_html, body_text, links) = if mt.trim().chars().count() < 200 {
             if let Some(b) = body.as_ref() {
                 let (bh, bt, bl) = self.serialize_content(b, base_url, &index);
-                if bt.trim().len() > mt.trim().len() {
+                if bt.trim().chars().count() > mt.trim().chars().count() {
                     (bh, bt, bl)
                 } else {
                     (mh, mt, ml)
@@ -59,8 +71,8 @@ impl ReadabilityExtractor {
         };
 
         ExtractedContent {
-            url: base_url.clone(),
-            title: title.unwrap_or_else(|| base_url.to_string()),
+            url: page_url.clone(),
+            title: title.unwrap_or_else(|| page_url.to_string()),
             byline: metadata.og_title.clone(),
             body_text: body_text.trim().to_owned(),
             body_html,
@@ -577,13 +589,16 @@ impl Serializer<'_> {
             .as_deref()
             .and_then(|h| self.base_url.join(h).ok())
             .filter(is_navigable_url);
-        let (Some(href), Some(href_url)) = (href, resolved) else {
+        let (Some(_), Some(href_url)) = (href, resolved) else {
             self.children(handle);
             return;
         };
+        let href_url = resolve_ddg_redirect(href_url);
 
+        // body_html には解決済みの絶対 URL を書く。生の相対 URL のままだと、後段の Markdown 化や
+        // AST 化がページ URL（`<base href>` を無視した基準）で再解決してしまい、links 節と食い違う
         self.html
-            .push_str(&format!("<a href=\"{}\">", html_escape(&href)));
+            .push_str(&format!("<a href=\"{}\">", html_escape(href_url.as_str())));
         let mut link_text = String::new();
         for child in handle.children.borrow().iter() {
             self.node(child);
@@ -591,7 +606,6 @@ impl Serializer<'_> {
         }
         self.html.push_str("</a>");
 
-        let href_url = resolve_ddg_redirect(href_url);
         let trimmed = link_text.trim().to_owned();
         // 画像リンク等でアンカーテキストが空、または同一URLの重複は除外
         if !trimmed.is_empty() && self.seen_links.insert(href_url.clone()) {
@@ -668,14 +682,30 @@ fn is_block_tag(tag: &str) -> bool {
     )
 }
 
+/// 要素以下の可視テキストを集める。`script` / `style` / `template` の中身は本文ではないため除く。
+///
+/// 呼び出し元が script 要素自体を渡す場合（JSON-LD の読み取り）は、その中身を読む必要があるので
+/// 根だけは除外しない。
 pub(crate) fn collect_text(handle: &Handle, out: &mut String) {
+    collect_text_inner(handle, out, true);
+}
+
+fn collect_text_inner(handle: &Handle, out: &mut String, is_root: bool) {
     match &handle.data {
         NodeData::Text { contents } => {
             out.push_str(contents.borrow().as_ref());
         }
+        NodeData::Element { name, .. } => {
+            if !is_root && matches!(name.local.as_ref(), "script" | "style" | "template") {
+                return;
+            }
+            for child in handle.children.borrow().iter() {
+                collect_text_inner(child, out, false);
+            }
+        }
         _ => {
             for child in handle.children.borrow().iter() {
-                collect_text(child, out);
+                collect_text_inner(child, out, false);
             }
         }
     }
@@ -743,13 +773,30 @@ fn collect_meta(handle: &Handle, meta: &mut PageMetadata, base_url: &Url) {
                 .find(|a| a.name.local.as_ref() == "content")
                 .map(|a| a.value.as_ref().to_owned());
 
+            // メタデータは本文と別経路で LLM / 端末へ渡るため、リンクと同様に制御文字を除き、
+            // URL は解決してナビゲート可能なものだけ残す
             match (name_attr.as_deref(), property_attr.as_deref(), content) {
-                (Some("description"), _, Some(c)) => meta.description = Some(c),
-                (_, Some("og:description"), Some(c)) => {
-                    meta.description.get_or_insert(c);
+                (Some("description"), _, Some(c)) => {
+                    meta.description = Some(strip_control_chars(&c))
                 }
-                (_, Some("og:title"), Some(c)) => meta.og_title = Some(c),
-                (_, Some("og:image"), Some(c)) => meta.og_image = Some(c),
+                (_, Some("og:description"), Some(c)) => {
+                    meta.description
+                        .get_or_insert_with(|| strip_control_chars(&c));
+                }
+                (_, Some("og:title"), Some(c)) => meta.og_title = Some(strip_control_chars(&c)),
+                (_, Some("og:image"), Some(c)) => {
+                    // 空の content を join するとページ自身の URL になるため、値があるときだけ解決する
+                    let c = c.trim();
+                    if !c.is_empty() {
+                        if let Some(img) = base_url
+                            .join(c)
+                            .ok()
+                            .filter(|u| matches!(u.scheme(), "http" | "https"))
+                        {
+                            meta.og_image = Some(img.to_string());
+                        }
+                    }
+                }
                 _ => {}
             };
         } else if tag == "link" {
@@ -761,6 +808,7 @@ fn collect_meta(handle: &Handle, meta: &mut PageMetadata, base_url: &Url) {
                     .iter()
                     .find(|a| a.name.local.as_ref() == "href")
                     .and_then(|a| base_url.join(a.value.as_ref()).ok())
+                    .filter(is_navigable_url)
                 {
                     meta.canonical = Some(href);
                 }
@@ -816,7 +864,7 @@ fn collect_json_ld_scripts(handle: &Handle, out: &mut Vec<String>) {
 
 fn merge_json_ld_object(obj: &serde_json::Value, meta: &mut PageMetadata) {
     if meta.author.is_none() {
-        meta.author = extract_json_ld_author(obj);
+        meta.author = extract_json_ld_author(obj).map(|a| strip_control_chars(&a));
     }
     if meta.published_at.is_none() {
         meta.published_at = obj["datePublished"].as_str().and_then(parse_iso_date);
@@ -826,7 +874,7 @@ fn merge_json_ld_object(obj: &serde_json::Value, meta: &mut PageMetadata) {
     }
     if meta.description.is_none() {
         if let Some(desc) = obj["description"].as_str() {
-            meta.description = Some(desc.to_owned());
+            meta.description = Some(strip_control_chars(desc));
         }
     }
 }
@@ -864,18 +912,8 @@ fn parse_iso_date(s: &str) -> Option<DateTime<Utc>> {
     None
 }
 
-/// `duckduckgo.com/l/?uddg=<encoded_url>` のリダイレクト URL を実際の URL に解決する。
-/// DDG 以外の URL はそのまま返す。
-fn resolve_ddg_redirect(url: Url) -> Url {
-    if url.host_str() != Some("duckduckgo.com") || url.path() != "/l/" {
-        return url;
-    }
-    url.query_pairs()
-        .find(|(k, _)| k == "uddg")
-        .and_then(|(_, v)| v.parse::<Url>().ok())
-        .unwrap_or(url)
-}
-
+// `resolve_ddg_redirect` は `crate::search` の 1 つに統合している。複製すると片方だけ
+// ナビゲート可能性の検査を持つ状態になり、解決後の `javascript:` を通してしまったため
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1304,5 +1342,85 @@ mod tests {
         assert!(content.body_text.contains("テキスト"));
         // 閾値を緩くしている理由は test_many_links_extract_quickly と同じ
         assert!(elapsed.as_secs_f64() < 10.0, "{elapsed:?}");
+    }
+
+    /// DDG のリダイレクトラッパーが `javascript:` を指していても、解決後の URL を links に入れない
+    #[test]
+    fn test_ddg_redirect_resolving_to_unsafe_scheme_is_not_a_link() {
+        let html = format!(
+            r#"<html><body><article><p>{}</p>
+<a href="//duckduckgo.com/l/?uddg=javascript%3Aalert(1)">evil</a>
+<a href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fgood.example%2F">good</a>
+</article></body></html>"#,
+            "本文です。".repeat(40)
+        );
+        let content = extract_html(&html);
+        assert!(
+            content.links.iter().all(|l| is_navigable_url(&l.href)),
+            "{:?}",
+            content.links
+        );
+        assert!(
+            content
+                .links
+                .iter()
+                .all(|l| l.href.scheme() != "javascript"),
+            "{:?}",
+            content.links
+        );
+        // 正当な DDG リンクは実際の URL に解決される
+        assert!(
+            content
+                .links
+                .iter()
+                .any(|l| l.href.as_str() == "https://good.example/"),
+            "{:?}",
+            content.links
+        );
+    }
+
+    /// メタデータの URL はスキームを検査し、og:image は相対 URL を解決する。制御文字は除く。
+    /// `&#x9b;` は HTML5 の数値文字参照規則で `›`（U+203A）に再マップされてしまうため、
+    /// 実際の C1 制御文字（U+009B）はリテラルで埋め込む
+    #[test]
+    fn test_metadata_urls_are_resolved_and_filtered() {
+        let html = "<html><head>\
+<link rel=\"canonical\" href=\"javascript:alert(1)\">\
+<meta property=\"og:image\" content=\"/img/cover.png\">\
+<meta property=\"og:title\" content=\"T\u{9b}31m\">\
+<meta name=\"description\" content=\"desc\u{202e}\">\
+</head><body><p>x</p></body></html>";
+        let meta = extract_html(html).metadata;
+        assert_eq!(meta.canonical, None);
+        assert_eq!(
+            meta.og_image.as_deref(),
+            Some("https://example.com/img/cover.png")
+        );
+        assert_eq!(meta.og_title.as_deref(), Some("T31m"));
+        assert_eq!(meta.description.as_deref(), Some("desc"));
+
+        let bad_image = r#"<html><head><meta property="og:image" content="data:image/png;base64,AAAA"></head><body><p>x</p></body></html>"#;
+        assert_eq!(extract_html(bad_image).metadata.og_image, None);
+
+        // 空の content はページ自身の URL として解決されない
+        let empty_image = r#"<html><head><meta property="og:image" content=""></head><body><p>x</p></body></html>"#;
+        assert_eq!(extract_html(empty_image).metadata.og_image, None);
+    }
+
+    /// 記事内の `<div class="entry-header">` にある見出しはノイズとして消してはならない
+    #[test]
+    fn test_div_entry_header_inside_article_keeps_title() {
+        let html = format!(
+            r#"<html><body><article>
+<div class="entry-header"><h1>見出しタイトル</h1></div>
+<div class="entry-content"><p>{}</p></div></article></body></html>"#,
+            "本文です。".repeat(30)
+        );
+        let content = extract_html(&html);
+        assert!(
+            content.body_text.contains("見出しタイトル"),
+            "{}",
+            content.body_text
+        );
     }
 }

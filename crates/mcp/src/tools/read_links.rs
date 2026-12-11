@@ -8,12 +8,14 @@ use super::paging::{positive_usize_arg, usize_arg};
 /// 1 回の応答で返すリンク数の既定上限。
 /// ナビゲーションの多いポータルでは数千件になり、全件返すとクライアント側 LLM のコンテキストを溢れさせる
 pub const DEFAULT_LIMIT: usize = 200;
+/// `limit` の上限
+pub const MAX_LIMIT: usize = 1_000;
 
 pub async fn run(args: &Value) -> Result<String> {
     let url = super::parse_http_url(args)?;
     // フェッチ前に検証し、引数の誤りでネットワークアクセスを無駄にしない
     let offset = usize_arg(args, "offset", 0)?;
-    let limit = positive_usize_arg(args, "limit", DEFAULT_LIMIT)?;
+    let limit = positive_usize_arg(args, "limit", DEFAULT_LIMIT, MAX_LIMIT)?;
 
     let fetcher = super::mcp_fetcher();
     let extractor = ContentExtractor::new(ExtractorConfig::default());

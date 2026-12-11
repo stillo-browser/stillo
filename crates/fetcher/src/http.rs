@@ -72,6 +72,13 @@ pub struct HttpFetcher {
     client_open: Client,
     /// resolver とリダイレクトの各ホップで宛先を検査するクライアント
     client_guarded: Client,
+    /// 認証ヘッダー付き取得専用のクライアント（リダイレクト追随なし）。
+    ///
+    /// 認証ヘッダーを付けたまま別ホストへリダイレクトすると、ヘッダーが
+    /// 送り先へ漏れるため、ヘッダー付き取得ではリダイレクトを追わず、
+    /// 3xx をエラーとして返す（`fetch_inner` の `follow_redirects` 引数参照）。
+    client_open_no_redirect: Client,
+    client_guarded_no_redirect: Client,
     policy: PrivateNetworkPolicy,
     timeout_secs: u64,
     max_body_bytes: usize,
@@ -82,11 +89,16 @@ impl HttpFetcher {
         let policy = config.private_network;
         // 方針が Allow でも検査用クライアントは作る。呼び出し側が明示的に
         // DerivedGuard::Enforce を渡したときに、それを黙って無視しないため
-        let client_open = build_client(&config, false);
-        let client_guarded = build_client(&config, true);
+        let client_open = build_client(&config, false, true);
+        let client_guarded = build_client(&config, true, true);
+        // 認証ヘッダー付き取得専用。config.follow_redirects の値によらず追随しない
+        let client_open_no_redirect = build_client(&config, false, false);
+        let client_guarded_no_redirect = build_client(&config, true, false);
 
         Self {
             client_open,
+            client_open_no_redirect,
+            client_guarded_no_redirect,
             client_guarded,
             policy,
             timeout_secs: config.timeout_secs,
@@ -118,13 +130,16 @@ impl HttpFetcher {
     }
 
     /// 追加ヘッダーを付けて GET する（検索API等の認証ヘッダー用）。
+    ///
+    /// 認証ヘッダーはリダイレクト先（別ホスト）へ漏らさないため追随せず、
+    /// 3xx 応答は `FetchError::Redirect` として返す。
     pub async fn fetch_with_headers(
         &self,
         url: &Url,
         headers: &[(&str, &str)],
     ) -> Result<RawHtml, FetchError> {
         let guard = self.derived_guard(url).await;
-        self.fetch_inner(url, headers, guard).await
+        self.fetch_inner(url, headers, guard, false).await
     }
 
     /// 起点の判定結果を明示して取得する（フレーム等の派生取得用）。
@@ -133,7 +148,7 @@ impl HttpFetcher {
         url: &Url,
         guard: DerivedGuard,
     ) -> Result<RawHtml, FetchError> {
-        self.fetch_inner(url, &[], guard).await
+        self.fetch_inner(url, &[], guard, true).await
     }
 
     async fn fetch_inner(
@@ -141,16 +156,23 @@ impl HttpFetcher {
         url: &Url,
         extra_headers: &[(&str, &str)],
         guard: DerivedGuard,
+        follow_redirects: bool,
     ) -> Result<RawHtml, FetchError> {
         let deny = guard == DerivedGuard::Enforce;
         net_guard::check_url(url, deny).map_err(|reason| FetchError::Blocked {
             url: url.clone(),
             reason,
         })?;
-        let client = if deny {
-            &self.client_guarded
+        let client = if follow_redirects {
+            if deny {
+                &self.client_guarded
+            } else {
+                &self.client_open
+            }
+        } else if deny {
+            &self.client_guarded_no_redirect
         } else {
-            &self.client_open
+            &self.client_open_no_redirect
         };
 
         let mut request = client.get(url.as_str());
@@ -162,6 +184,20 @@ impl HttpFetcher {
             .await
             .map_err(|e| map_reqwest_error(e, url, self.timeout_secs))?;
 
+        // 認証ヘッダー付き取得ではリダイレクトを追わない。3xx の本文を結果として
+        // 返すと呼び出し側が成功と誤認するため、明示的にエラーにする
+        if !follow_redirects && (300..400).contains(&response.status().as_u16()) {
+            let status = response.status().as_u16();
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("(unknown)");
+            return Err(FetchError::Redirect(format!(
+                "authenticated fetch does not follow redirects (status {} to {})",
+                status, location
+            )));
+        }
         let status = response.status().as_u16();
         if status >= 400 {
             return Err(FetchError::Http {
@@ -216,8 +252,8 @@ async fn origin_is_public(url: &Url) -> bool {
     }
 }
 
-fn build_client(config: &HttpConfig, guarded: bool) -> Client {
-    let redirect_policy = if config.follow_redirects {
+fn build_client(config: &HttpConfig, guarded: bool, follow_redirects: bool) -> Client {
+    let redirect_policy = if follow_redirects && config.follow_redirects {
         let max = config.max_redirects;
         // 既定の Policy::limited ではホップ先を検査できないため custom にする。
         // スキーム検査は常に行い、検査モードでは IP リテラルのホップも弾く
@@ -573,5 +609,92 @@ mod tests {
         assert!(check_redirect_target(&hop("http://127.0.0.1:8080/"), false).is_ok());
         // スキーム検査はモードに関係なく効く
         assert!(check_redirect_target(&hop("ftp://127.0.0.1/"), false).is_err());
+    }
+
+    /// 認証ヘッダー付き取得はリダイレクトを追わない。リダイレクト先のサーバーへ実際に
+    /// 接続が来ないこと（= ヘッダーに載せたキーが漏れないこと）を、受信側で直接確認する。
+    /// `Redirect` エラーが返るだけでは「追随してから別の理由で失敗した」実装も通ってしまう
+    #[tokio::test]
+    async fn fetch_with_headers_never_sends_the_key_to_a_redirect_target() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // リダイレクト先。受信した接続数とリクエスト全文を記録する
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_requests = Arc::new(std::sync::Mutex::new(String::new()));
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        {
+            let (hits, reqs) = (target_hits.clone(), target_requests.clone());
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = target.accept().await {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    reqs.lock()
+                        .unwrap()
+                        .push_str(&String::from_utf8_lossy(&buf[..n]));
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await
+                        .ok();
+                }
+            });
+        }
+
+        // 発信元。別ホスト（= 別ポート）の target へ 302 する
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = origin.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(resp.as_bytes()).await.ok();
+            }
+        });
+
+        let fetcher = HttpFetcher::new(HttpConfig::default());
+        let url = Url::parse(&format!("http://127.0.0.1:{origin_port}/")).unwrap();
+        let err = fetcher
+            .fetch_with_headers(&url, &[("X-Subscription-Token", "super-secret-key")])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FetchError::Redirect(_)), "{err:?}");
+
+        // 追随していれば、ここで target に接続とキーが届いている
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "リダイレクト先に接続が来ている"
+        );
+        assert!(
+            !target_requests.lock().unwrap().contains("super-secret-key"),
+            "キーがリダイレクト先へ漏れた"
+        );
+    }
+
+    /// 対照: 認証ヘッダーなしの通常取得は従来どおりリダイレクトを追う
+    #[tokio::test]
+    async fn plain_fetch_still_follows_redirects() {
+        fn redirect_then_ok(line: &str) -> Vec<u8> {
+            if line.starts_with("GET /final") {
+                ok_html(line)
+            } else {
+                b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec()
+            }
+        }
+        let port = serve(redirect_then_ok).await;
+        let fetcher = HttpFetcher::new(HttpConfig::default());
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+        let raw = fetcher.fetch(&url).await.unwrap();
+        assert!(String::from_utf8_lossy(&raw.bytes).contains("hello"));
+        assert_eq!(raw.url.path(), "/final");
     }
 }

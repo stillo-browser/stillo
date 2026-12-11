@@ -392,11 +392,23 @@ impl<'a> DocRenderer<'a> {
     }
 
     fn render_list_item(&mut self, depth: usize, ordered: bool, number: usize, inlines: &[Inline]) {
-        let prefix = if ordered {
-            format!("{}{number}. ", "  ".repeat(depth))
+        let marker = if ordered {
+            format!("{number}. ")
         } else {
-            format!("{}• ", "  ".repeat(depth.saturating_sub(1)))
+            "• ".to_owned()
         };
+        // 深いネストでも本文が画面外へ出ないよう、マーカーの幅と本文 1 桁分を残してインデントを抑える。
+        // HTML のネストは深さ 512 まで許されるため、深さそのままだとインデントだけで端末幅を超える
+        let marker_width = display_width(&marker);
+        // 通常は unordered が depth-1 段、ordered が depth 段のインデント（既存の見た目を保つ）。
+        // 深いネストでも本文が画面外へ出ないよう、マーカーの幅と本文 1 桁分を残して上限を設ける
+        let desired = if ordered {
+            depth.saturating_mul(2)
+        } else {
+            depth.saturating_sub(1).saturating_mul(2)
+        };
+        let indent_cols = desired.min(self.width.saturating_sub(marker_width + 1));
+        let prefix = format!("{}{}", " ".repeat(indent_cols), marker);
         self.begin_prefixed(&prefix, Style::default().fg(Color::DarkGray), None);
         self.render_inlines(inlines, Style::default());
         self.end_prefixed();

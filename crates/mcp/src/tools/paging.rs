@@ -60,12 +60,17 @@ pub fn usize_arg(args: &Value, name: &str, default: usize) -> Result<usize> {
     }
 }
 
-/// 1 以上の整数の引数を読む。0 件・0 文字の取得は意味がなく、ページングが進まなくなるため拒否する
-pub fn positive_usize_arg(args: &Value, name: &str, default: usize) -> Result<usize> {
-    match usize_arg(args, name, default)? {
-        0 => Err(anyhow!("'{}' must be at least 1", name)),
-        n => Ok(n),
+/// 1 以上の整数の引数を読む。0 件・0 文字の取得は意味がなく、ページングが進まなくなるため拒否する。
+/// `max` を超える値は切り詰めずエラーにする。黙って切り捨てると呼び出し側が全件取得したと誤認するため
+pub fn positive_usize_arg(args: &Value, name: &str, default: usize, max: usize) -> Result<usize> {
+    let n = usize_arg(args, name, default)?;
+    if n == 0 {
+        return Err(anyhow!("'{}' must be at least 1", name));
     }
+    if n > max {
+        return Err(anyhow!("'{}' must be at most {}", name, max));
+    }
+    Ok(n)
 }
 
 #[cfg(test)]
@@ -117,6 +122,14 @@ mod tests {
         assert!(usize_arg(&a, "f", 9).is_err());
         assert!(usize_arg(&a, "s", 9).is_err());
         assert_eq!(usize_arg(&a, "z", 9).unwrap(), 0);
-        assert!(positive_usize_arg(&a, "z", 9).is_err());
+        assert!(positive_usize_arg(&a, "z", 9, 100).is_err());
+        assert_eq!(positive_usize_arg(&a, "n", 9, 100).unwrap(), 5);
+        assert_eq!(positive_usize_arg(&a, "missing", 9, 100).unwrap(), 9);
+        let err = positive_usize_arg(&json!({"n": 101}), "n", 9, 100).unwrap_err();
+        assert!(err.to_string().contains("must be at most 100"), "{err}");
+        assert_eq!(
+            positive_usize_arg(&json!({"n": 100}), "n", 9, 100).unwrap(),
+            100
+        );
     }
 }

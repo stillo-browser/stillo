@@ -13,8 +13,9 @@ use crate::document::{ExtractedContent, ExtractedLink, RawHtml, SpaDetection};
 
 #[derive(Debug, Clone)]
 pub struct ExtractorConfig {
+    /// SPA 判定に使う本文テキスト長の閾値（これ未満かつ SPA の痕跡があれば委譲対象）
     pub min_content_length: usize,
-    pub noise_selectors: Vec<String>,
+    /// 本文抽出時にリンクを残すか
     pub preserve_links: bool,
 }
 
@@ -22,7 +23,6 @@ impl Default for ExtractorConfig {
     fn default() -> Self {
         Self {
             min_content_length: 500,
-            noise_selectors: vec![],
             preserve_links: true,
         }
     }
@@ -71,7 +71,8 @@ impl ContentExtractor {
     pub fn detect_frames(&self, raw: &RawHtml) -> Vec<Url> {
         let html_str = decode_bytes(raw);
         let dom = parse_html(&html_str);
-        collect_frame_srcs(&dom.document, &raw.url)
+        let base = document_base_url(&dom.document, &raw.url);
+        collect_frame_srcs(&dom.document, &base)
     }
 
     /// 文書全体から <a href> を収集する。readability による本文絞り込みを経ないため、
@@ -79,11 +80,49 @@ impl ContentExtractor {
     pub fn extract_links(&self, raw: &RawHtml) -> Vec<ExtractedLink> {
         let html_str = decode_bytes(raw);
         let dom = parse_html(&html_str);
+        let base = document_base_url(&dom.document, &raw.url);
         let mut links = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        collect_anchor_links(&dom.document, &raw.url, &mut links, &mut seen);
+        collect_anchor_links(&dom.document, &base, &mut links, &mut seen);
         links
     }
+}
+
+/// 文書の基準 URL を決める。最初の `<base href>` をページ URL で解決したものを使い、
+/// `<base>` が無い・解決できない場合はページ URL をそのまま返す。
+///
+/// 相対リンクはブラウザでは `<base>` を基準に解決されるため、これを見ないと別ホストの
+/// アセットや記事リンクを誤ったホストへ解決してしまう。
+///
+/// WHATWG HTML の「document base URL」に合わせ、**href を持つ最初の `<base>` だけ**を見る。
+/// その href が解釈できない場合や scheme が `data:` / `javascript:` の場合は、2 個目以降の
+/// `<base>` を探さずページ URL に戻す（ブラウザと同じ挙動。後続を探すと、ブラウザが無視する
+/// `<base>` で別ホストへ解決してしまう）。
+pub(crate) fn document_base_url(root: &markup5ever_rcdom::Handle, page_url: &Url) -> Url {
+    let mut stack = vec![root.clone()];
+    while let Some(node) = stack.pop() {
+        if let NodeData::Element { name, attrs, .. } = &node.data {
+            if name.local.as_ref() == "base" {
+                let href = attrs
+                    .borrow()
+                    .iter()
+                    .find(|a| a.name.local.as_ref() == "href")
+                    .map(|a| a.value.as_ref().to_owned());
+                if let Some(href) = href {
+                    return page_url
+                        .join(&href)
+                        .ok()
+                        .filter(|base| !matches!(base.scheme(), "data" | "javascript"))
+                        .unwrap_or_else(|| page_url.clone());
+                }
+            }
+        }
+        // 文書順で最初の `<base>` を採用する
+        for child in node.children.borrow().iter().rev() {
+            stack.push(child.clone());
+        }
+    }
+    page_url.clone()
 }
 
 /// バイト列のエンコードを判定して UTF-8 に変換する。
@@ -118,12 +157,11 @@ fn decode_bytes(raw: &RawHtml) -> String {
 }
 
 /// DOM の最大深さ。これより深い部分木は切り捨てる。
-///
 /// readability・SPA 判定・リンク収集などの DOM 走査は再帰で実装されている。
 /// html5ever はネスト深さを制限しないため、<div> を数千段ネストした HTML で
 /// tokio ワーカースレッド（2MB スタック）がスタックオーバーフローし、プロセスごと abort する。
 /// 実在するページの DOM 深さは通常 100 未満なので、512 で切っても本文は失われない。
-const MAX_DOM_DEPTH: usize = 512;
+pub(crate) const MAX_DOM_DEPTH: usize = 512;
 
 /// パースを打ち切る DOM の深さ。
 ///
@@ -185,7 +223,7 @@ fn char_floor(s: &str, max: usize) -> usize {
 /// 深さ max_depth に達したノードの子をすべて外す。
 /// この関数自体が深い DOM を処理するため、再帰ではなく明示スタックで走査する。
 /// 外した部分木の解放は markup5ever_rcdom の Node::drop が反復的に行うため、解放時にもスタックは消費しない。
-fn truncate_deep_nodes(root: &markup5ever_rcdom::Handle, max_depth: usize) {
+pub(crate) fn truncate_deep_nodes(root: &markup5ever_rcdom::Handle, max_depth: usize) {
     let mut stack = vec![(root.clone(), 0usize)];
     while let Some((node, depth)) = stack.pop() {
         if depth >= max_depth {
@@ -210,16 +248,68 @@ fn extract_charset_from_content_type(content_type: &str) -> Option<String> {
     })
 }
 
-/// HTML バイト列の先頭 4096 バイトをバイト列のまま走査し、
+/// HTML バイト列の先頭 4096 バイトをバイト列のまま走査し、`<meta ...>` タグ内の
 /// `charset=` 属性値を ASCII レベルで抽出する。
+///
 /// Shift_JIS 等の非 UTF-8 バイト列でも meta タグ部分は ASCII のため動作する。
+/// タグの外（コメントや本文）に現れる `charset=` を拾うと、実際の宣言と違う文字コードで
+/// デコードしてしまうため、必ず `<meta` から `>` の範囲だけを見る。
 fn sniff_charset_from_bytes(bytes: &[u8]) -> Option<String> {
     let head = &bytes[..bytes.len().min(4096)];
+    let mut pos = 0;
+    while let Some(offset) = head[pos..]
+        .windows(5)
+        .position(|w| w.eq_ignore_ascii_case(b"<meta"))
+    {
+        let tag_start = pos + offset;
+        let rest = &head[tag_start..];
+        // 引用符の中の `>` はタグ終端ではない（`content="a > b"`）。最初の `>` で切ると
+        // 後続の charset を読み落として誤った文字コードでデコードしてしまう。
+        // 入力は非 UTF-8 のバイト列でもありうるため、文字列化せずバイト列のまま走査する
+        let tag_end = find_tag_end_bytes(rest).unwrap_or(rest.len());
+        if let Some(label) = charset_in_tag(&rest[..tag_end]) {
+            return Some(label);
+        }
+        pos = tag_start + tag_end.max(1);
+        if pos >= head.len() {
+            break;
+        }
+    }
+    None
+}
+
+/// `<` で始まるバイト列から、タグを終える `>` の位置を返す。
+///
+/// 引用符の中の `>` はタグ終端ではない。HTML の非引用属性値では `'` / `"` が文字として
+/// 現れうる（`src=/it's.png`）ため、値の開始（直前の非空白文字が `=`）の引用符だけを
+/// 引用状態に入れる。
+fn find_tag_end_bytes(tag: &[u8]) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    let mut after_equals = false;
+    for (i, &b) in tag.iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if matches!(b, b'"' | b'\'') && after_equals {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        if !b.is_ascii_whitespace() {
+            after_equals = b == b'=';
+        }
+    }
+    None
+}
+
+/// `<meta ...>` の内部（`<` の直後から `>` の手前まで）にある `charset=` の値を返す。
+fn charset_in_tag(tag: &[u8]) -> Option<String> {
     let needle = b"charset=";
-    let pos = head
+    let pos = tag
         .windows(needle.len())
         .position(|w| w.eq_ignore_ascii_case(needle))?;
-    let after = &head[pos + needle.len()..];
+    let after = &tag[pos + needle.len()..];
     // 引用符を読み飛ばす
     let after = after
         .strip_prefix(b"\"")
@@ -228,7 +318,7 @@ fn sniff_charset_from_bytes(bytes: &[u8]) -> Option<String> {
     let val: Vec<u8> = after
         .iter()
         .copied()
-        .take_while(|&b| !matches!(b, b'"' | b'\'' | b';' | b' ' | b'>' | b'\n' | b'\r'))
+        .take_while(|&b| !matches!(b, b'"' | b'\'' | b';' | b' ' | b'>' | b'\n' | b'\r' | b'/'))
         .collect();
     if val.is_empty() {
         return None;
@@ -670,5 +760,105 @@ mod tests {
         assert!(md.content.contains("foo bar"), "{}", md.content);
         assert!(!md.content.contains("alphabeta"), "{}", md.content);
         assert!(md.content.contains("c1 | c2"), "{}", md.content);
+    }
+
+    /// `<base href>` は文書全体の相対 URL 解決の基準になる（ブラウザと同じ挙動）
+    #[test]
+    fn test_base_href_changes_link_and_image_resolution() {
+        let html = r#"<html><head>
+            <base href="https://cdn.example.org/docs/">
+            <meta property="og:image" content="cover.png">
+        </head><body><article><p>Body text.</p>
+            <a href="rel.html">rel</a>
+            <a href="https://absolute.example/x">abs</a>
+        </article></body></html>"#;
+        let (content, links) = extract_from(html);
+
+        let hrefs: Vec<&str> = links.iter().map(|l| l.href.as_str()).collect();
+        assert!(
+            hrefs.contains(&"https://cdn.example.org/docs/rel.html"),
+            "{hrefs:?}"
+        );
+        assert!(hrefs.contains(&"https://absolute.example/x"), "{hrefs:?}");
+        assert_eq!(
+            content.metadata.og_image.as_deref(),
+            Some("https://cdn.example.org/docs/cover.png")
+        );
+        // 取得したページ自身の URL は base で置き換えない
+        assert_eq!(content.url.as_str(), "https://example.com/docs/");
+    }
+
+    /// 最初の `<base href>` だけを使う（2 個目以降は無視される）
+    #[test]
+    fn test_first_base_href_wins() {
+        let html = r#"<html><head>
+            <base href="https://first.example/a/">
+            <base href="https://second.example/b/">
+        </head><body><article><p>Body text.</p><a href="x">x</a></article></body></html>"#;
+        let (_, links) = extract_from(html);
+        assert_eq!(links[0].href.as_str(), "https://first.example/a/x");
+    }
+
+    /// コメントや本文中の `charset=` を文字コード宣言と誤認しない
+    #[test]
+    fn test_charset_sniff_ignores_text_outside_meta() {
+        // タグ外の charset= は無視され、実際の meta 宣言（Shift_JIS）が使われる
+        let html = "<!-- charset=utf-8 --><p>前置き</p><meta charset=\"Shift_JIS\"><p>日本語</p>";
+        let (sjis, _, _) = encoding_rs::SHIFT_JIS.encode(html);
+        let raw = raw_bytes(sjis.into_owned(), "text/html");
+        let decoded = decode_bytes(&raw);
+        assert!(decoded.contains("日本語"), "{decoded}");
+
+        // meta が無ければ、本文中の charset= は採用しない（UTF-8 のまま読む）
+        let raw = raw_bytes(
+            "<p>charset=Shift_JIS は本文</p>".as_bytes().to_vec(),
+            "text/html",
+        );
+        assert_eq!(decode_bytes(&raw), "<p>charset=Shift_JIS は本文</p>");
+    }
+
+    /// リンクのアンカーテキストに script の中身を混ぜない
+    #[test]
+    fn test_link_text_excludes_script_and_style() {
+        let html = r#"<html><body><article><p>Body text.</p>
+            <a href="/x"><script>evil()</script><style>.c{}</style>visible</a>
+        </article></body></html>"#;
+        let (_, links) = extract_from(html);
+        let anchor = links.iter().find(|l| l.href.path() == "/x").expect("link");
+        assert_eq!(anchor.text, "visible");
+    }
+
+    /// `<base>` は href を持つ最初の 1 個だけを見る。解釈できない値や data:/javascript: は
+    /// ページ URL に戻し、後続の `<base>` で別ホストへ解決しない（ブラウザと同じ挙動）
+    #[test]
+    fn test_base_href_follows_browser_rules() {
+        for bad in ["javascript:void(0)", "data:text/html,x"] {
+            let html = format!(
+                r#"<html><head>
+                <base href="{bad}">
+                <base href="https://second.example/b/">
+                </head><body><article><p>Body text.</p><a href="rel">x</a></article></body></html>"#
+            );
+            let (_, links) = extract_from(&html);
+            let hrefs: Vec<&str> = links.iter().map(|l| l.href.as_str()).collect();
+            assert!(
+                hrefs.contains(&"https://example.com/docs/rel"),
+                "{bad}: {hrefs:?}"
+            );
+        }
+    }
+
+    /// meta タグの引用符内の `>` でタグを切らない（charset 宣言を見落とさない）
+    #[test]
+    fn test_charset_sniff_handles_gt_inside_quoted_meta_attribute() {
+        let html = "<html><head>\
+<meta name=\"description\" content=\"a > b\">\
+<meta name=\"keywords\" content=\"x\">\
+<style>p{}</style>\
+<meta charset=\"Shift_JIS\">\
+</head><body><p>日本語</p></body></html>";
+        let (sjis, _, _) = encoding_rs::SHIFT_JIS.encode(html);
+        let raw = raw_bytes(sjis.into_owned(), "text/html");
+        assert!(decode_bytes(&raw).contains("日本語"));
     }
 }

@@ -40,10 +40,35 @@ impl DepthTrackingSink {
 
     fn record(&mut self, child: &NodeOrText<Handle>, depth: usize) {
         if let NodeOrText::AppendNode(node) = child {
-            self.depths.insert(Rc::as_ptr(node), depth);
+            let ptr = Rc::as_ptr(node);
+            // 既に深さが記録された部分木が別の場所へ再挿入された場合、子孫の記録は古い深さの
+            // ままになる。差分だけずらして、以後の append が古い基準で計算されないようにする
+            if let Some(previous) = self.depths.insert(ptr, depth) {
+                self.shift_descendants(node, depth as isize - previous as isize);
+            }
             if depth > self.max_depth.get() {
                 self.max_depth.set(depth);
             }
+        }
+    }
+
+    /// `root` の子孫（root 自身は含めない）の記録済み深さを `delta` だけずらす。
+    /// 深い DOM でも再帰でスタックを消費しないよう明示スタックで走査する
+    fn shift_descendants(&mut self, root: &Handle, delta: isize) {
+        if delta == 0 {
+            return;
+        }
+        let mut stack: Vec<Handle> = root.children.borrow().iter().cloned().collect();
+        while let Some(node) = stack.pop() {
+            let ptr = Rc::as_ptr(&node);
+            if let Some(depth) = self.depths.get_mut(&ptr) {
+                *depth = (*depth as isize + delta).max(0) as usize;
+                let updated = *depth;
+                if updated > self.max_depth.get() {
+                    self.max_depth.set(updated);
+                }
+            }
+            stack.extend(node.children.borrow().iter().cloned());
         }
     }
 }
@@ -143,11 +168,33 @@ impl TreeSink for DepthTrackingSink {
     }
 
     fn remove_from_parent(&mut self, target: &Handle) {
+        // 記録は残す。部分木が同じ形のまま再挿入されることが多く、相対的な深さは保たれるため。
+        // 別の深さへ再挿入された場合は `record` が差分を子孫へ反映する
         self.inner.remove_from_parent(target)
     }
 
-    fn reparent_children(&mut self, node: &Handle, new_parent: &Handle) {
-        self.inner.reparent_children(node, new_parent)
+    fn reparent_children(&mut self, node: &Handle, _new_parent: &Handle) {
+        // rcdom の実装は移動時に node の children を `mem::take` で空にするため、
+        // 移動対象のハンドルは委譲前に確保しておく（後から node.children を読むと空）
+        let moved: Vec<Handle> = node.children.borrow().iter().cloned().collect();
+        self.inner.reparent_children(node, _new_parent);
+
+        // html5ever 0.27 の adoption agency は「new_parent を node の下へ append する前に」
+        // reparent_children を呼ぶ（tree_builder/mod.rs step 16 → 17）。この時点で new_parent は
+        // まだ深さ未登録なので、移動後の子の深さは `depth_of(node) + 2`（new_parent が
+        // depth_of(node)+1 の位置に入り、その子になる）。移動前の子は depth_of(node)+1 なので差分は +1。
+        // new_parent の記録に依存すると、この順序では必ず差分が取れず再配置が無効になる
+        let delta: isize = 1;
+        for child in &moved {
+            if let Some(depth) = self.depths.get_mut(&Rc::as_ptr(child)) {
+                *depth = (*depth as isize + delta).max(0) as usize;
+                let updated = *depth;
+                if updated > self.max_depth.get() {
+                    self.max_depth.set(updated);
+                }
+            }
+            self.shift_descendants(child, delta);
+        }
     }
 
     fn is_mathml_annotation_xml_integration_point(&self, handle: &Handle) -> bool {

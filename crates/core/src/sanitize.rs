@@ -25,7 +25,18 @@ pub fn sanitize_for_tui(s: &str) -> String {
 }
 
 fn is_unsafe_control(c: char) -> bool {
-    c.is_control() && c != '\n' && c != '\t'
+    // Bidi / zero-width formatting can spoof terminal rendering (Trojan Source style),
+    // so treat them like control characters even though they are not Cc.
+    (c.is_control() && c != '\n' && c != '\t')
+        || matches!(
+            c,
+            '\u{200b}'..='\u{200d}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+        )
 }
 
 /// リンクとして扱ってよい URL か（http / https / mailto のみ許可）。
@@ -47,10 +58,49 @@ impl BrowsePage {
         sanitize_document(&mut self.doc);
         for link in &mut self.links {
             link.text = sanitize_for_tui(&link.text);
+            if let Some(rel) = &mut link.rel {
+                *rel = sanitize_for_tui(rel);
+            }
         }
-        self.markdown = strip_control_chars(&self.markdown);
+        // Non-navigable hrefs (javascript:, data:, ...) must not reach LLM/browser link opening.
+        self.links.retain(|l| is_navigable_url(&l.href));
+        // `markdown` は 'd' キーや MCP 経由でそのまま LLM に渡るため、AST/links と同じ
+        // 許可リストをここでも適用する（フィードの概要など、生テキスト由来のリンク記法が混入しうる）
+        self.markdown = strip_control_chars(&strip_unsafe_markdown_links(&self.markdown));
         self
     }
+}
+
+/// Markdown 中の `[text](dest)` のうち、dest のスキームが非ナビゲートなものをリンク記法から外す。
+///
+/// リンク先だけを落とし、`[text]` としてテキストは残す（内容を消さない）。
+/// 制御文字の除去と違い、ここは「リンクとして機能させない」ことが目的。
+fn strip_unsafe_markdown_links(markdown: &str) -> String {
+    let mut out = String::with_capacity(markdown.len());
+    let mut rest = markdown;
+    while let Some(pos) = rest.find("](") {
+        let dest_start = pos + 2;
+        let Some(close_rel) = rest[dest_start..].find(')') else {
+            break;
+        };
+        let close = dest_start + close_rel;
+        let dest = rest[dest_start..close].trim_start();
+        let scheme = dest
+            .split_once(':')
+            .map(|(scheme, _)| scheme.to_ascii_lowercase());
+        if matches!(
+            scheme.as_deref(),
+            Some("javascript" | "data" | "vbscript" | "file")
+        ) {
+            // `]` まではそのまま残し、`(dest)` を落とす
+            out.push_str(&rest[..pos + 1]);
+        } else {
+            out.push_str(&rest[..close + 1]);
+        }
+        rest = &rest[close + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn sanitize_document(doc: &mut Document) {
@@ -72,7 +122,7 @@ fn sanitize_document(doc: &mut Document) {
 }
 
 fn sanitize_inlines(inlines: &mut [Inline]) {
-    for inline in inlines {
+    for inline in inlines.iter_mut() {
         match inline {
             Inline::Text(s)
             | Inline::Bold(s)
@@ -84,6 +134,16 @@ fn sanitize_inlines(inlines: &mut [Inline]) {
                 *href = sanitize_for_tui(href);
             }
             Inline::SoftBreak => {}
+        }
+    }
+    // Non-navigable Link href becomes plain Text (keep the text).
+    for inline in inlines.iter_mut() {
+        if let Inline::Link { text, href } = inline {
+            if let Ok(u) = url::Url::parse(href) {
+                if !is_navigable_url(&u) {
+                    *inline = Inline::Text(std::mem::take(text));
+                }
+            }
         }
     }
 }
@@ -108,7 +168,9 @@ mod tests {
 
     #[test]
     fn keeps_non_control_unicode() {
-        let s = "日本語 emoji 😀 \u{200b}zwsp";
+        // U+00A0 (NBSP) is not a control/format char and must be preserved.
+        // (ZWSP U+200B is now stripped as zero-width formatting.)
+        let s = "日本語 emoji 😀 \u{a0}nbsp";
         assert_eq!(strip_control_chars(s), s);
     }
 
@@ -149,5 +211,30 @@ mod tests {
             panic!()
         };
         assert!(content.starts_with("    fn x()"));
+    }
+
+    /// markdown 内に残ったリンク記法にも許可リストを適用する
+    #[test]
+    fn markdown_links_with_unsafe_schemes_are_defused() {
+        let page = BrowsePage {
+            title: "T".into(),
+            url: Url::parse("https://example.com/").unwrap(),
+            doc: Document::default(),
+            links: vec![],
+            markdown: "see [a](javascript:alert(1)) and [b](https://ok.example/) and [c](data:text/html,x)"
+                .to_owned(),
+        }
+        .sanitize_for_terminal();
+        assert!(!page.markdown.contains("javascript:"), "{}", page.markdown);
+        assert!(!page.markdown.contains("data:text"), "{}", page.markdown);
+        // リンク先だけを外し、テキストは残す
+        assert!(page.markdown.contains("[a]"), "{}", page.markdown);
+        assert!(page.markdown.contains("[c]"), "{}", page.markdown);
+        // 安全なリンクはそのまま
+        assert!(
+            page.markdown.contains("[b](https://ok.example/)"),
+            "{}",
+            page.markdown
+        );
     }
 }
