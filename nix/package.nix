@@ -23,7 +23,6 @@ let
       ../Cargo.toml
       ../Cargo.lock
       ../crates
-      ../config
       ../README.md
     ];
   };
