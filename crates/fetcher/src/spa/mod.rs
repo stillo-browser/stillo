@@ -258,7 +258,10 @@ mod tests {
             socket_path: sock.clone(),
         })
         .with_timeout(Duration::from_secs(1));
-        let url = Url::parse("https://example.com/").unwrap();
+        // 宛先は公開 IP リテラルにする。チェーン既定の private_guard（Enforce）は送信前に
+        // DNS 解決まで含めて検査するため、ホスト名を使うと DNS の無い環境（Nix サンドボックス等）で
+        // Blocked になり、タイムアウトの検証にならない
+        let url = Url::parse("http://8.8.8.8/").unwrap();
         let started = std::time::Instant::now();
         let err = chain.fetch_with_js(&url).await.unwrap_err();
         let _ = std::fs::remove_dir_all(&dir);
