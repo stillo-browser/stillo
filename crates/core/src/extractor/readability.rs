@@ -1401,6 +1401,10 @@ mod tests {
 
         let bad_image = r#"<html><head><meta property="og:image" content="data:image/png;base64,AAAA"></head><body><p>x</p></body></html>"#;
         assert_eq!(extract_html(bad_image).metadata.og_image, None);
+
+        // 空の content はページ自身の URL として解決されない
+        let empty_image = r#"<html><head><meta property="og:image" content=""></head><body><p>x</p></body></html>"#;
+        assert_eq!(extract_html(empty_image).metadata.og_image, None);
     }
 
     /// 記事内の `<div class="entry-header">` にある見出しはノイズとして消してはならない
