@@ -88,6 +88,10 @@ impl McpServer {
                              Private, loopback and link-local addresses are rejected unless STILLO_ALLOW_PRIVATE_NETWORK=1 is set on the server.",
                             tools::fetch_url::DEFAULT_MAX_CHARS
                         ),
+                        "annotations": {
+                            "readOnlyHint": true,
+                            "openWorldHint": true
+                        },
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -492,6 +496,8 @@ mod tests {
         let tools = resp["result"]["tools"].as_array().unwrap();
         let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap().clone();
         let fetch = tool("fetch_url");
+        assert_eq!(fetch["annotations"]["readOnlyHint"], true);
+        assert_eq!(fetch["annotations"]["openWorldHint"], true);
         assert!(!fetch["description"]
             .as_str()
             .unwrap()
