@@ -1,4 +1,5 @@
 use crate::document::{ExtractedContent, ExtractedLink, PageMetadata};
+use crate::html_to_ast::{collapse_whitespace, is_valid_language, language_from_class};
 use crate::sanitize::{is_navigable_url, strip_control_chars};
 use crate::search::resolve_ddg_redirect;
 use chrono::{DateTime, Utc};
@@ -23,6 +24,11 @@ const CONTENT_CLASS_PATTERNS: &[&str] = &["article", "content", "main", "post", 
 /// 複数の article のうち 1 件がテキスト総量のこの割合を超えたら、その 1 件を本文とみなす。
 /// 記事本文 + 小さな関連記事カードという構造で、共通の親まで広げてノイズを拾わないため。
 const DOMINANT_ARTICLE_RATIO: f64 = 2.0 / 3.0;
+
+/// pre の言語名を探すときに遡る親要素の段数。
+/// Jekyll や Qiita は `div > div.highlight > pre` の外側の div に言語名を書くため 2 段まで見る。
+/// それより上はページ全体の言語設定（`lang-ja` など）を拾いやすいので見ない。
+const LANGUAGE_WRAPPER_LEVELS: usize = 2;
 
 pub struct ReadabilityExtractor {
     pub preserve_links: bool,
@@ -73,7 +79,7 @@ impl ReadabilityExtractor {
         ExtractedContent {
             url: page_url.clone(),
             title: title.unwrap_or_else(|| page_url.to_string()),
-            byline: metadata.og_title.clone(),
+            byline: metadata.author.clone(),
             body_text: body_text.trim().to_owned(),
             body_html,
             links,
@@ -96,6 +102,9 @@ impl ReadabilityExtractor {
             links: Vec::new(),
             seen_links: HashSet::new(),
             pre_depth: 0,
+            in_strong: false,
+            in_em: false,
+            code_start: None,
         };
         s.node(handle);
         (s.html, s.text, s.links)
@@ -107,11 +116,13 @@ fn node_key(handle: &Handle) -> usize {
     Rc::as_ptr(handle) as usize
 }
 
-/// 部分木のテキスト量（script/style を除き、前後の空白を除いたバイト数）
+/// 部分木のテキスト量（script/style を除き、前後の空白を除いたバイト数）と構造
 #[derive(Debug, Clone, Copy, Default)]
 struct TextStats {
     text: usize,
     link: usize,
+    /// 子孫に、直列化でブロックとして書き出す要素があるか
+    has_block: bool,
 }
 
 /// 抽出 1 回分の DOM の事前解析結果。
@@ -126,6 +137,10 @@ struct DomIndex {
     class_exempt: HashSet<usize>,
     /// article 内の header 要素。記事タイトルを含むのでタグ・クラスによるノイズ判定をしない。
     article_headers: HashSet<usize>,
+    /// pre / code の子孫。シンタックスハイライトは `hljs-comment` や `token comment` のように
+    /// コメント欄と同じ語をクラス名に使うため、クラス/ID によるノイズ判定をしない。
+    /// `class_exempt` は「登録済みなら祖先も登録済み」を前提に走査を打ち切るので、混ぜずに分ける。
+    code_descendants: HashSet<usize>,
     text_stats: HashMap<usize, TextStats>,
 }
 
@@ -134,10 +149,11 @@ impl DomIndex {
         let mut index = DomIndex {
             class_exempt: HashSet::new(),
             article_headers: HashSet::new(),
+            code_descendants: HashSet::new(),
             text_stats: HashMap::new(),
         };
         let mut ancestors = Vec::new();
-        index.visit(root, false, false, &mut ancestors);
+        index.visit(root, false, false, false, &mut ancestors);
         index
     }
 
@@ -146,15 +162,17 @@ impl DomIndex {
         handle: &Handle,
         in_article: bool,
         in_link: bool,
+        in_code: bool,
         ancestors: &mut Vec<usize>,
     ) -> TextStats {
         let key = node_key(handle);
-        let (in_article, in_link) = match &handle.data {
+        let (in_article, in_link, in_code) = match &handle.data {
             NodeData::Text { contents } => {
                 let n = contents.borrow().trim().len();
                 return TextStats {
                     text: n,
                     link: if in_link { n } else { 0 },
+                    has_block: false,
                 };
             }
             NodeData::Element { name, .. } => {
@@ -176,17 +194,25 @@ impl DomIndex {
                 if tag == "header" && in_article {
                     self.article_headers.insert(key);
                 }
-                (in_article || tag == "article", in_link || tag == "a")
+                if in_code {
+                    self.code_descendants.insert(key);
+                }
+                (
+                    in_article || tag == "article",
+                    in_link || tag == "a",
+                    in_code || matches!(tag, "pre" | "code"),
+                )
             }
-            _ => (in_article, in_link),
+            _ => (in_article, in_link, in_code),
         };
 
         let mut stats = TextStats::default();
         ancestors.push(key);
         for child in handle.children.borrow().iter() {
-            let c = self.visit(child, in_article, in_link, ancestors);
+            let c = self.visit(child, in_article, in_link, in_code, ancestors);
             stats.text += c.text;
             stats.link += c.link;
+            stats.has_block |= c.has_block || is_block_element(child);
         }
         ancestors.pop();
         self.text_stats.insert(key, stats);
@@ -211,7 +237,7 @@ impl DomIndex {
         if NOISE_TAGS.contains(&name.local.as_ref()) {
             return true;
         }
-        if self.class_exempt.contains(&key) {
+        if self.class_exempt.contains(&key) || self.code_descendants.contains(&key) {
             return false;
         }
         attrs.borrow().iter().any(|attr| {
@@ -514,6 +540,12 @@ struct Serializer<'a> {
     seen_links: HashSet<Url>,
     /// pre の内側では空白に意味があるため畳まない
     pre_depth: usize,
+    /// 書き出し中の装飾。同じ装飾が入れ子になると Markdown で `****` と並んで記法が壊れるため、
+    /// 最も外側だけをタグにする
+    in_strong: bool,
+    in_em: bool,
+    /// 書き出し中のインラインコードが始まる html 上の位置
+    code_start: Option<usize>,
 }
 
 impl Serializer<'_> {
@@ -539,6 +571,9 @@ impl Serializer<'_> {
                     "script" | "style" | "noscript" | "iframe" => (),
                     "a" if self.preserve_links => self.anchor(handle, &attrs.borrow()),
                     _ if is_block_tag(tag) => self.block(handle, tag),
+                    "strong" | "b" => self.inline(handle, "strong"),
+                    "em" | "i" => self.inline(handle, "em"),
+                    "code" => self.inline(handle, "code"),
                     _ => self.children(handle),
                 }
             }
@@ -562,16 +597,91 @@ impl Serializer<'_> {
             return;
         }
         if tag == "pre" {
+            // サイトごとに書かれる場所が違う言語名を、後段が読む `<code class="language-*">` に揃える
+            let language = if self.pre_depth == 0 {
+                code_block_language(handle)
+            } else {
+                None
+            };
+            if let Some(language) = &language {
+                self.html
+                    .push_str(&format!("<code class=\"language-{language}\">"));
+            }
             self.pre_depth += 1;
-        }
-        self.children(handle);
-        if tag == "pre" {
+            self.children(handle);
             self.pre_depth -= 1;
+            if language.is_some() {
+                self.html.push_str("</code>");
+            }
+        } else {
+            self.children(handle);
         }
         self.html.push_str("</");
         self.html.push_str(tag);
         self.html.push('>');
         self.break_text(cell);
+    }
+
+    /// 太字・斜体・インラインコードを書き出す。`tag` は出力するタグ名（b/i は strong/em に揃える）。
+    fn inline(&mut self, handle: &Handle, tag: &'static str) {
+        let stats = self.index.stats(handle);
+        let nested = match tag {
+            "strong" => self.in_strong,
+            "em" => self.in_em,
+            _ => false,
+        };
+        // コードの内側は文字どおりの内容なので装飾しない。段落や改行をまたぐ装飾は Markdown で
+        // 表せず `**` だけが残り、中身のないアイコン用の `<i>` も `**` になるため、中身だけを残す
+        if nested
+            || self.pre_depth > 0
+            || self.code_start.is_some()
+            || stats.has_block
+            || stats.text == 0
+        {
+            self.children(handle);
+            return;
+        }
+
+        let start = self.html.len();
+        match tag {
+            "code" => {
+                self.code_start = Some(start);
+                self.children(handle);
+                // 途中のリンクで区切り直されると開始位置が変わる
+                if let Some(start) = self.code_start.take() {
+                    self.wrap_inline(start, tag);
+                }
+            }
+            "strong" => {
+                self.in_strong = true;
+                self.children(handle);
+                self.in_strong = false;
+                self.wrap_inline(start, tag);
+            }
+            _ => {
+                self.in_em = true;
+                self.children(handle);
+                self.in_em = false;
+                self.wrap_inline(start, tag);
+            }
+        }
+    }
+
+    /// `start` 以降に書いた html を `tag` で囲む。
+    /// `**注意: **` のように記号の内側へ空白が入ると Markdown で装飾にならないため、
+    /// 両端の空白はタグの外へ出す。
+    fn wrap_inline(&mut self, start: usize, tag: &str) {
+        let inner = self.html.split_off(start);
+        let content = inner.trim();
+        if content.is_empty() {
+            self.html.push_str(&inner);
+            return;
+        }
+        let lead = inner.len() - inner.trim_start().len();
+        let tail = lead + content.len();
+        self.html.push_str(&inner[..lead]);
+        self.html.push_str(&format!("<{tag}>{content}</{tag}>"));
+        self.html.push_str(&inner[tail..]);
     }
 
     fn anchor(&mut self, handle: &Handle, attrs: &[html5ever::Attribute]) {
@@ -595,16 +705,32 @@ impl Serializer<'_> {
         };
         let href_url = resolve_ddg_redirect(href_url);
 
+        // `<code>Vec&lt;<a>T</a>&gt;</code>` のようにコード内にリンクがあると、コードスパンの中には
+        // リンクを書けず辿れなくなる。コードをリンクの前後で区切り、リンクの内側にも付け直す
+        let in_code = self.code_start.take();
+        if let Some(start) = in_code {
+            self.wrap_inline(start, "code");
+        }
+
         // body_html には解決済みの絶対 URL を書く。生の相対 URL のままだと、後段の Markdown 化や
         // AST 化がページ URL（`<base href>` を無視した基準）で再解決してしまい、links 節と食い違う
         self.html
             .push_str(&format!("<a href=\"{}\">", html_escape(href_url.as_str())));
+        if in_code.is_some() {
+            self.code_start = Some(self.html.len());
+        }
         let mut link_text = String::new();
         for child in handle.children.borrow().iter() {
             self.node(child);
             collect_text(child, &mut link_text);
         }
+        if let Some(start) = self.code_start.take() {
+            self.wrap_inline(start, "code");
+        }
         self.html.push_str("</a>");
+        if in_code.is_some() {
+            self.code_start = Some(self.html.len());
+        }
 
         let trimmed = link_text.trim().to_owned();
         // 画像リンク等でアンカーテキストが空、または同一URLの重複は除外
@@ -680,6 +806,57 @@ fn is_block_tag(tag: &str) -> bool {
             | "thead"
             | "tbody"
     )
+}
+
+fn is_block_element(handle: &Handle) -> bool {
+    matches!(&handle.data, NodeData::Element { name, .. } if is_block_tag(name.local.as_ref()))
+}
+
+/// pre のコードの言語名を返す。code → pre → 近い親要素の順に探す。
+fn code_block_language(pre: &Handle) -> Option<String> {
+    let own = find_tag(pre, "code")
+        .and_then(|code| declared_language(&code, &["language-", "lang-"]))
+        .or_else(|| declared_language(pre, &["language-", "lang-"]));
+    if own.is_some() {
+        return own;
+    }
+    let mut current = pre.clone();
+    for _ in 0..LANGUAGE_WRAPPER_LEVELS {
+        current = parent_of(&current)?;
+        if let NodeData::Element { name, .. } = &current.data {
+            if matches!(name.local.as_ref(), "article" | "main" | "body" | "html") {
+                return None;
+            }
+        }
+        // `lang-ja` のように自然言語を表すクラスと区別できないため、親要素では `lang-` を見ない
+        if let Some(language) = declared_language(&current, &["language-"]) {
+            return Some(language);
+        }
+    }
+    None
+}
+
+/// 要素の class（`prefixes` で始まるもの）か data-lang / data-language に書かれた言語名
+fn declared_language(handle: &Handle, prefixes: &[&str]) -> Option<String> {
+    let NodeData::Element { attrs, .. } = &handle.data else {
+        return None;
+    };
+    let attrs = attrs.borrow();
+    let value = |n: &str| {
+        attrs
+            .iter()
+            .find(|a| a.name.local.as_ref() == n)
+            .map(|a| a.value.as_ref())
+    };
+    value("class")
+        .and_then(|class| language_from_class(class, prefixes))
+        .or_else(|| {
+            ["data-lang", "data-language"]
+                .into_iter()
+                .filter_map(value)
+                .find(|v| is_valid_language(v))
+                .map(str::to_owned)
+        })
 }
 
 /// 要素以下の可視テキストを集める。`script` / `style` / `template` の中身は本文ではないため除く。
@@ -779,6 +956,11 @@ fn collect_meta(handle: &Handle, meta: &mut PageMetadata, base_url: &Url) {
                 (Some("description"), _, Some(c)) => {
                     meta.description = Some(strip_control_chars(&c))
                 }
+                (Some("author"), _, Some(c)) => {
+                    if meta.author.is_none() {
+                        meta.author = normalize_author(&c);
+                    }
+                }
                 (_, Some("og:description"), Some(c)) => {
                     meta.description
                         .get_or_insert_with(|| strip_control_chars(&c));
@@ -864,7 +1046,7 @@ fn collect_json_ld_scripts(handle: &Handle, out: &mut Vec<String>) {
 
 fn merge_json_ld_object(obj: &serde_json::Value, meta: &mut PageMetadata) {
     if meta.author.is_none() {
-        meta.author = extract_json_ld_author(obj).map(|a| strip_control_chars(&a));
+        meta.author = extract_json_ld_author(obj).and_then(|a| normalize_author(&a));
     }
     if meta.published_at.is_none() {
         meta.published_at = obj["datePublished"].as_str().and_then(parse_iso_date);
@@ -877,6 +1059,14 @@ fn merge_json_ld_object(obj: &serde_json::Value, meta: &mut PageMetadata) {
             meta.description = Some(strip_control_chars(desc));
         }
     }
+}
+
+/// 著者名を 1 行に整える。空なら None を返し、次の候補（JSON-LD など）で補えるようにする。
+/// byline は Markdown の `*...*` の中に置くため、改行が残ると装飾が途切れる。
+fn normalize_author(raw: &str) -> Option<String> {
+    let name = collapse_whitespace(&strip_control_chars(raw));
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 fn extract_json_ld_author(obj: &serde_json::Value) -> Option<String> {
@@ -1242,7 +1432,9 @@ mod tests {
             content.body_text
         );
         assert!(
-            content.body_html.contains("foo bar"),
+            content
+                .body_html
+                .contains("<strong>foo</strong> <em>bar</em>"),
             "{:?}",
             content.body_html
         );

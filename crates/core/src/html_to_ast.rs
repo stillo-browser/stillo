@@ -211,15 +211,8 @@ impl Parser {
             "code" if self.in_pre => {
                 // pre 内 code の lang を class 属性から取得する
                 if let Some(class) = extract_attr(attrs, "class") {
-                    // "language-xxx" または "lang-xxx" 形式に対応
-                    for part in class.split_whitespace() {
-                        if let Some(lang) = part.strip_prefix("language-") {
-                            self.pre_lang = Some(lang.to_owned());
-                            break;
-                        } else if let Some(lang) = part.strip_prefix("lang-") {
-                            self.pre_lang = Some(lang.to_owned());
-                            break;
-                        }
+                    if let Some(lang) = language_from_class(&class, &["language-", "lang-"]) {
+                        self.pre_lang = Some(lang);
                     }
                 }
             }
@@ -493,6 +486,26 @@ pub(crate) fn is_generic_block(tag: &str) -> bool {
             | "details"
             | "summary"
     )
+}
+
+/// class 属性値から `language-rust` のような言語名を取り出す
+pub(crate) fn language_from_class(class: &str, prefixes: &[&str]) -> Option<String> {
+    class
+        .split_whitespace()
+        .filter_map(|part| prefixes.iter().find_map(|p| part.strip_prefix(p)))
+        .find(|lang| is_valid_language(lang))
+        .map(str::to_owned)
+}
+
+/// 言語名として後段へ渡してよい文字列か。
+/// ページ由来の値を HTML の属性と Markdown のフェンス行に書くため、`"` やバッククォートで
+/// 構造を壊されないよう、言語名に現れる文字だけを許可する（`c++`、`c#`、`objective-c` など）。
+pub(crate) fn is_valid_language(lang: &str) -> bool {
+    !lang.is_empty()
+        && lang.len() <= 32
+        && lang
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'#' | b'.' | b'_'))
 }
 
 /// 連続する空白文字（改行・タブを含む）を半角空白 1 つに畳む
