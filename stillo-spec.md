@@ -569,8 +569,8 @@ async trait の複雑さを避けるため、enum ディスパッチで実装す
 // crates/llm/src/client.rs
 
 pub struct CompletionConfig {
-    pub max_tokens: u32,    // default: 1024
-    pub temperature: f32,   // default: 0.3（事実抽出向け）
+    pub max_tokens: u32,    // default: 1024（本文の上限。Anthropic へは思考分の 16000 を足して送る）
+    pub temperature: f32,   // default: 0.3（事実抽出向け）。OpenAI 互換 API にだけ送る
 }
 
 /// 利用可能な LLM プロバイダーを保持する enum。
@@ -593,7 +593,7 @@ impl LlmProvider {
 
 pub struct AnthropicClient {
     api_key: String,
-    model: String,    // ANTHROPIC_MODEL または "claude-sonnet-4-5"
+    model: String,    // ANTHROPIC_MODEL または "claude-sonnet-5-6"
     http: reqwest::Client,
 }
 
