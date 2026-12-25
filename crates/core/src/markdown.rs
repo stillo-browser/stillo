@@ -1,7 +1,7 @@
 use crate::document::{ExtractedContent, MarkdownDocument};
 use crate::html_to_ast::{
     collapse_whitespace, extract_attr, find_tag_end, html_decode, is_generic_block, is_tag_start,
-    parse_tag_inner as parse_tag,
+    language_from_class, parse_tag_inner as parse_tag,
 };
 use crate::sanitize::is_navigable_url;
 use chrono::{DateTime, Utc};
@@ -96,6 +96,8 @@ struct HtmlToMarkdown {
     cell_count: usize,
     /// 開いている `<pre>` の本文。内容に応じたフェンス長を決めるため、閉じるまで溜める
     pre_buf: Option<String>,
+    /// 開いている `<pre>` の言語名。フェンスの直後に書く
+    pre_lang: Option<String>,
     /// スキップ中の要素名（script / style）。中身は本文ではないので出力しない
     skip_tag: Option<String>,
     /// インラインコードの本文を溜める。閉じたときに内容に応じた長さのバッククォートで囲む
@@ -116,6 +118,7 @@ impl HtmlToMarkdown {
             pre_depth: 0,
             cell_count: 0,
             pre_buf: None,
+            pre_lang: None,
             skip_tag: None,
             inline_code: None,
             suppressed_quotes: 0,
@@ -227,7 +230,13 @@ impl HtmlToMarkdown {
             ("strong" | "b", _) => self.push_str("**"),
             ("em" | "i", _) => self.push_str("*"),
             // pre 内の code はフェンスで囲まれているのでバッククォートを足さない
-            ("code", _) if self.pre_depth > 0 => {}
+            ("code", _) if self.pre_depth > 0 => {
+                if let Some(class) = extract_attr(attrs, "class") {
+                    if let Some(lang) = language_from_class(&class, &["language-", "lang-"]) {
+                        self.pre_lang = Some(lang);
+                    }
+                }
+            }
             ("code", false) => {
                 // 本文は閉じタグまで溜め、内容にバッククォートが含まれていても壊れない
                 // 長さの区切り文字を閉じるときに決める
@@ -360,7 +369,8 @@ impl HtmlToMarkdown {
                 if href.is_empty() {
                     self.push_text(text);
                 } else {
-                    self.push_str(&format!("[{}]({})", escape_link_text(text), href));
+                    // 角括弧は push_text で溜めるときにエスケープ済み
+                    self.push_str(&format!("[{}]({})", text, href));
                 }
             }
             None => {}
@@ -406,7 +416,12 @@ impl HtmlToMarkdown {
             return;
         }
         // HTML の空白の扱いに合わせて畳む。改行を残すと引用・リスト内で行が記法の外へはみ出す
-        let collapsed = collapse_whitespace(text);
+        let mut collapsed = collapse_whitespace(text);
+        // リンクを閉じるときにまとめてエスケープすると、コードスパン内の `[` にまで `\` が付き、
+        // そのまま表示されてしまうため、地の文だけをここでエスケープする
+        if matches!(self.frames.last(), Some(Frame::Link { href, .. }) if !href.is_empty()) {
+            collapsed = escape_brackets(&collapsed);
+        }
         let buf = self.buf();
         let text = if buf.is_empty() || buf.ends_with(char::is_whitespace) {
             collapsed.trim_start()
@@ -422,6 +437,9 @@ impl HtmlToMarkdown {
         let Some(content) = self.inline_code.take() else {
             return;
         };
+        // コードスパン内の改行は Markdown では空白と同じ意味になる。そのまま書くと
+        // 見出しや表の行の中でスパンが途切れるため、空白にしておく
+        let content = content.replace(['\r', '\n'], " ");
         if content.is_empty() {
             return;
         }
@@ -440,6 +458,7 @@ impl HtmlToMarkdown {
     /// 溜めていた `<pre>` の本文を、内容に応じた長さのフェンスで囲んで出力する。
     /// 閉じタグが来なかった場合も呼ぶ（本文を捨てない）
     fn flush_pre(&mut self) {
+        let lang = self.pre_lang.take().unwrap_or_default();
         let Some(content) = self.pre_buf.take() else {
             return;
         };
@@ -453,7 +472,7 @@ impl HtmlToMarkdown {
         };
         let fence = "`".repeat(longest_backtick_run(&content).saturating_add(1).max(3));
         self.ensure_line_break();
-        self.push_str(&format!("\n{fence}\n{content}{fence}\n\n"));
+        self.push_str(&format!("\n{fence}{lang}\n{content}{fence}\n\n"));
     }
 
     /// 現在行に内容があれば改行する。空行やリスト記号だけの行では改行しない
@@ -547,9 +566,12 @@ fn quote_lines(content: &str) -> String {
 /// `]` や改行がそのままだとリンク記法が途中で閉じたり段落が分かれたりする。
 /// RSS・検索結果の Markdown 生成からも使う
 pub(crate) fn escape_link_text(text: &str) -> String {
-    let collapsed = collapse_whitespace(text);
-    let mut out = String::with_capacity(collapsed.len());
-    for c in collapsed.trim().chars() {
+    escape_brackets(collapse_whitespace(text).trim())
+}
+
+fn escape_brackets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
         if matches!(c, '\\' | '[' | ']') {
             out.push('\\');
         }

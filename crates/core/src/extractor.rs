@@ -756,8 +756,7 @@ mod tests {
 
         let md = crate::markdown::MarkdownSerializer::new(Default::default())
             .serialize(&content, chrono::DateTime::<chrono::Utc>::default());
-        // readability はインライン装飾タグを出力しないため、語の間の空白だけを確認する
-        assert!(md.content.contains("foo bar"), "{}", md.content);
+        assert!(md.content.contains("**foo** *bar*"), "{}", md.content);
         assert!(!md.content.contains("alphabeta"), "{}", md.content);
         assert!(md.content.contains("c1 | c2"), "{}", md.content);
     }

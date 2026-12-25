@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>設定ファイルの読み込み | Example Blog</title>
+<meta property="og:title" content="設定ファイルの読み込み">
+<script type="application/ld+json">
+{"@type": "Article", "author": {"@type": "Person", "name": "山田太郎"}}
+</script>
+</head>
+<body class="has-sidebar">
+<nav class="menu">ナビゲーション</nav>
+<article>
+<h1>設定ファイルの読み込み</h1>
+<p>設定は <code>Config::load()</code> で読みます。<strong>注意: </strong>戻り値は<em>必ず</em>確認します。<i class="icon-info"></i></p>
+<h2><code>highlight.js</code> の例</h2>
+<pre><code class="hljs language-rust"><span class="hljs-comment">// 設定を読む</span>
+<span class="hljs-keyword">let</span> config = Config::load()?;
+</code></pre>
+<h2>Prism の例</h2>
+<pre class="language-python"><code><span class="token comment"># 設定を読む</span>
+config = load(<span class="token string">"app.toml"</span>)
+</code></pre>
+<p>型は <code>Vec&lt;<a href="/api/Item">Item</a>&gt;</code> です。</p>
+<div class="comment-list"><p>読者コメント: <code>spam()</code></p></div>
+</article>
+<aside class="sidebar">サイドバー</aside>
+</body>
+</html>
