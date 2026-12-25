@@ -102,6 +102,8 @@ impl ReadabilityExtractor {
             links: Vec::new(),
             seen_links: HashSet::new(),
             pre_depth: 0,
+            pre_text_start: 0,
+            pre_line_ended: false,
             in_strong: false,
             in_em: false,
             code_start: None,
@@ -540,6 +542,11 @@ struct Serializer<'a> {
     seen_links: HashSet<Url>,
     /// pre の内側では空白に意味があるため畳まない
     pre_depth: usize,
+    /// 書き出し中の pre の本文が始まる text 上の位置
+    pre_text_start: usize,
+    /// pre 内のブロック要素の境界を通過し、次の内容の前で行を改める必要があるか。
+    /// 境界ですぐ改行を書くと、ソース上の改行と重なって空行が増える
+    pre_line_ended: bool,
     /// 書き出し中の装飾。同じ装飾が入れ子になると Markdown で `****` と並んで記法が壊れるため、
     /// 最も外側だけをタグにする
     in_strong: bool,
@@ -561,6 +568,13 @@ impl Serializer<'_> {
                     // `<b>foo</b> <i>bar</i>` の間の空白ノードを捨てると語が連結するため、1 空白に畳んで残す
                     self.push_space();
                 } else {
+                    if self.pre_depth > 0 {
+                        // ソース側に改行があるなら、それを行の区切りとして使う
+                        if t.starts_with('\n') {
+                            self.pre_line_ended = false;
+                        }
+                        self.flush_pre_line();
+                    }
                     self.html.push_str(&html_escape(&t));
                     self.text.push_str(&t);
                 }
@@ -588,6 +602,10 @@ impl Serializer<'_> {
     }
 
     fn block(&mut self, handle: &Handle, tag: &str) {
+        if self.pre_depth > 0 {
+            self.pre_line(handle, tag);
+            return;
+        }
         let cell = matches!(tag, "td" | "th");
         self.break_text(cell);
         self.html.push('<');
@@ -598,17 +616,18 @@ impl Serializer<'_> {
         }
         if tag == "pre" {
             // サイトごとに書かれる場所が違う言語名を、後段が読む `<code class="language-*">` に揃える
-            let language = if self.pre_depth == 0 {
-                code_block_language(handle)
-            } else {
-                None
-            };
+            let language = code_block_language(handle);
             if let Some(language) = &language {
                 self.html
                     .push_str(&format!("<code class=\"language-{language}\">"));
             }
             self.pre_depth += 1;
+            self.pre_text_start = self.text.len();
             self.children(handle);
+            if self.index.stats(handle).has_block {
+                self.trim_blank_pre_line();
+            }
+            self.pre_line_ended = false;
             self.pre_depth -= 1;
             if language.is_some() {
                 self.html.push_str("</code>");
@@ -620,6 +639,76 @@ impl Serializer<'_> {
         self.html.push_str(tag);
         self.html.push('>');
         self.break_text(cell);
+    }
+
+    /// pre 内のブロック要素を、タグではなく改行文字で書き出す。
+    ///
+    /// 行を `<br>` や行ごとの `<div>` で分けるハイライターがあるが、後段は pre の中身を
+    /// 文字どおりのテキストとして扱うため、タグのまま渡すと行がつながってしまう。
+    fn pre_line(&mut self, handle: &Handle, tag: &str) {
+        match tag {
+            "br" => {
+                self.flush_pre_line();
+                self.html.push('\n');
+                self.text.push('\n');
+            }
+            // 行番号の表は 1 行（tr）が 1 行のコードなので、セルでは行を改めない
+            "td" | "th" => {
+                if !self.pre_line_ended && self.pre_line_has_content() {
+                    self.html.push(' ');
+                    self.text.push(' ');
+                }
+                self.children(handle);
+            }
+            _ => {
+                self.trim_blank_pre_line();
+                self.end_pre_line();
+                self.children(handle);
+                self.end_pre_line();
+            }
+        }
+    }
+
+    fn pre_line_has_content(&self) -> bool {
+        let content = &self.text[self.pre_text_start..];
+        !content.is_empty() && !content.ends_with('\n')
+    }
+
+    fn end_pre_line(&mut self) {
+        self.pre_line_ended = self.pre_line_has_content();
+    }
+
+    fn flush_pre_line(&mut self) {
+        if std::mem::take(&mut self.pre_line_ended) {
+            self.html.push('\n');
+            self.text.push('\n');
+        }
+    }
+
+    /// 書きかけの行が空白だけなら取り除く。行ごとの要素を字下げして並べたソースでは、
+    /// 要素の間の改行と字下げはコードの一部ではないため。
+    fn trim_blank_pre_line(&mut self) {
+        // 前の境界から何も書いていないなら調べ直さない。空の要素が大量に並ぶページで
+        // 同じ行を毎回走査すると二乗の計算量になる
+        if self.pre_line_ended {
+            return;
+        }
+        let content = &self.text[self.pre_text_start..];
+        let keep = if content.trim().is_empty() {
+            0
+        } else {
+            let line_start = content.rfind('\n').map_or(0, |i| i + 1);
+            if !content[line_start..].trim().is_empty() {
+                return;
+            }
+            line_start
+        };
+        let removed = content.len() - keep;
+        // 空白の間にリンクの閉じタグなどが挟まっている場合は、タグを壊さないよう触らない
+        if self.html.ends_with(&content[keep..]) {
+            self.html.truncate(self.html.len() - removed);
+            self.text.truncate(self.text.len() - removed);
+        }
     }
 
     /// 太字・斜体・インラインコードを書き出す。`tag` は出力するタグ名（b/i は strong/em に揃える）。

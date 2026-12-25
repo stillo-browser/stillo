@@ -274,3 +274,81 @@ fn byline_is_author_and_never_the_page_title() {
         Some("鈴木花子")
     );
 }
+
+/// 改行文字ではなくタグで行を分けるコードブロックでも、行がつながらない。
+/// Markdown と TUI 用 AST は別々に pre を解釈するため、両方を確かめる。
+#[test]
+fn code_lines_split_by_tags_are_kept() {
+    for (name, html, expected) in [
+        ("br", "<pre><code>a<br>  b<br/>c</code></pre>", "a\n  b\nc"),
+        (
+            "行ごとの div",
+            r#"<pre><code><div class="line">a</div><div class="line">  b</div></code></pre>"#,
+            "a\n  b",
+        ),
+        (
+            "空行は br だけの div",
+            "<pre><div>a</div><div><br></div><div>b</div></pre>",
+            "a\n\nb",
+        ),
+        (
+            "行末に br がある span（Docusaurus）",
+            r#"<pre><code><span class="token-line">a<br></span><span class="token-line"><br></span><span class="token-line">b<br></span></code></pre>"#,
+            "a\n\nb",
+        ),
+        (
+            "行ごとの div を字下げして並べたソース",
+            "<pre><code>\n  <div>a</div>\n  <div>b</div>\n</code></pre>",
+            "a\nb",
+        ),
+        (
+            "div の中に改行文字もある",
+            "<pre><div>a\n</div><div>b\n</div></pre>",
+            "a\nb",
+        ),
+        (
+            "行番号の表",
+            "<pre><table><tr><td>1</td><td>a</td></tr><tr><td>2</td><td>b</td></tr></table></pre>",
+            "1 a\n2 b",
+        ),
+        (
+            "表の空の行番号セルの後の字下げ",
+            r#"<pre><table><tr><td data-n="1"></td><td>a</td></tr><tr><td data-n="2"></td><td>  b</td></tr></table></pre>"#,
+            "a\n  b",
+        ),
+        ("リスト", "<pre><ol><li>a</li><li>b</li></ol></pre>", "a\nb"),
+        (
+            "リンクで終わる行",
+            r#"<pre><div><a href="/x">a</a></div><div>b</div></pre>"#,
+            "a\nb",
+        ),
+        // 改行文字だけのコードは、空行や行末の空白も含めて変えない
+        (
+            "改行文字",
+            "<pre>\n\na\n\n\n  b  \nc</pre>",
+            "\na\n\n\n  b  \nc",
+        ),
+    ] {
+        let blocks = article_blocks(html);
+        let [Block::CodeBlock { content, .. }] = blocks.as_slice() else {
+            panic!("{name}: {blocks:?}");
+        };
+        assert_eq!(content.trim_end_matches('\n'), expected, "{name}: AST");
+
+        let content = extract(&format!(
+            "<html><head><title>T</title></head><body><article><p>x</p>{html}</article></body></html>"
+        ));
+        let md = to_markdown(&content);
+        let fenced = md
+            .split_once("```\n")
+            .and_then(|(_, rest)| rest.split_once("\n```"))
+            .unwrap_or_else(|| panic!("{name}: {md}"))
+            .0;
+        assert_eq!(fenced, expected, "{name}: Markdown");
+        assert!(
+            content.body_text.contains(expected.trim()),
+            "{name}: body_text {:?}",
+            content.body_text
+        );
+    }
+}
