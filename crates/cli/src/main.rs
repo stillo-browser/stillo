@@ -693,13 +693,14 @@ async fn extract_fields(
 }
 
 /// max_tokens 到達で打ち切られた自然文の応答を、警告付きで部分出力として受け入れる。
-/// qa/summarize では途中までの文章でも利用価値があり、エラーにすると何も表示されなくなるため
+/// qa/summarize では途中までの文章でも利用価値があり、エラーにすると何も表示されなくなるため。
+/// 本文が空の場合（思考だけで上限に達したとき等）は見せるものが無く、空行を成功として返すことになるのでエラーのままにする
 fn accept_truncated(result: Result<String, LlmError>) -> Result<String, LlmError> {
     match result {
         Err(LlmError::Truncated {
             max_tokens,
             partial,
-        }) => {
+        }) if !partial.trim().is_empty() => {
             eprintln!(
                 "warning: LLM output was truncated at max_tokens={}",
                 max_tokens
@@ -978,6 +979,22 @@ mod tests {
             render_page(&p, &OutputFormat::Markdown, Some(0)),
             "あいうえお"
         );
+    }
+
+    /// 途中までの本文は警告付きで採用し、本文が空なら空行を成功として出さずエラーのままにする
+    #[test]
+    fn truncated_output_is_accepted_only_when_it_has_text() {
+        let truncated = |partial: &str| {
+            Err(LlmError::Truncated {
+                max_tokens: 1,
+                partial: partial.to_owned(),
+            })
+        };
+        assert_eq!(accept_truncated(truncated("half")).unwrap(), "half");
+        assert!(matches!(
+            accept_truncated(truncated(" \n")),
+            Err(LlmError::Truncated { .. })
+        ));
     }
 
     /// plain は Markdown の見出し記号を付けない。

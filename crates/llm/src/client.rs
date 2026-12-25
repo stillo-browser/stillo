@@ -2,10 +2,21 @@ use reqwest::Client;
 use serde::Deserialize;
 use url::Url;
 
-/// LLM API 呼び出し全体の上限。
+/// LLM API 呼び出し全体の上限（Anthropic は `ANTHROPIC_REQUEST_TIMEOUT` を使う）。
 /// 無期限に待つと応答しない LLM 1 件で CLI や MCP の該当リクエストが永久に返らなくなる。
 /// max_tokens 分の生成が完了する程度の余裕を持たせた値にしている
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// Anthropic 呼び出しの上限。
+/// 思考トークンの分だけ生成量の上限が増えており（`ANTHROPIC_THINKING_ALLOWANCE`）、120 秒のままだと
+/// 上限に達する前にタイムアウトして、部分出力も残らないまま失敗しうるため長めに取る
+const ANTHROPIC_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+/// 思考（thinking）のために max_tokens へ上乗せするトークン数。
+/// 現行の Claude は常に思考し、その消費も max_tokens に数えられる。本文用の上限だけを送ると
+/// 思考で使い切り、本文が空のまま打ち切られることがある。
+/// 値は Anthropic の移行ガイドが文書処理向けに示す目安に合わせた
+const ANTHROPIC_THINKING_ALLOWANCE: u32 = 16_000;
+/// ANTHROPIC_MODEL 未設定時のモデル
+const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-5-6";
 /// Ollama 等のローカルエンドポイントが起動していない場合に早く失敗させるための接続上限
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// レスポンス本文の読み取り上限。エラーメッセージやデバッグ出力へ無制限の本文を載せると
@@ -86,7 +97,9 @@ impl Message {
 
 #[derive(Debug, Clone)]
 pub struct CompletionConfig {
+    /// 本文に使える出力トークン数の上限。思考の分は含めない（Anthropic 経路では送信時に上乗せする）
     pub max_tokens: u32,
+    /// OpenAI 互換 API にだけ送る。現行の Claude は既定値以外の temperature を 400 で拒否するため
     pub temperature: f32,
 }
 
@@ -171,7 +184,7 @@ impl LlmProvider {
             // 認証が不要なプロバイダでも x-api-key フィールド自体は必須のものがあるため、ヘッダを省かずダミー値を送る。
             // プロバイダ側で無視される前提の値であり、秘密情報ではない
             let key = anthropic_key.unwrap_or_else(|| "proxy-managed".to_owned());
-            let model = model_or(&var, "ANTHROPIC_MODEL", "claude-sonnet-4-5");
+            let model = model_or(&var, "ANTHROPIC_MODEL", DEFAULT_ANTHROPIC_MODEL);
             let url = match anthropic_base {
                 Some(u) => parse_base_url("ANTHROPIC_BASE_URL", &u)?,
                 None => keyed_base_url(&var, "ANTHROPIC_BASE_URL", "https://api.anthropic.com")?,
@@ -281,7 +294,7 @@ impl AnthropicClient {
             model,
             base_url,
             http: Client::builder()
-                .timeout(REQUEST_TIMEOUT)
+                .timeout(ANTHROPIC_REQUEST_TIMEOUT)
                 .connect_timeout(CONNECT_TIMEOUT)
                 .build()
                 .expect("failed to build HTTP client"),
@@ -307,11 +320,16 @@ impl AnthropicClient {
             .map(|m| serde_json::json!({"role": m.role, "content": m.content}))
             .collect();
 
+        let max_tokens = config
+            .max_tokens
+            .saturating_add(ANTHROPIC_THINKING_ALLOWANCE);
+
+        // temperature は送らない。現行モデルは既定値以外を 400 で拒否する。古いモデルにだけ送る形にしないのは、
+        // ANTHROPIC_MODEL にはプロキシ独自の名前も入り、モデル名から対応可否を判定できないため。
+        // effort も、未対応のモデル（Haiku 4.5 等）を指定した利用者の呼び出しが失敗しうるので、モデルの既定に任せる
         let body = serde_json::json!({
             "model": self.model,
-            "max_tokens": config.max_tokens,
-            // 抽出用途の temperature=0.0 を効かせるため Anthropic 経路でも明示的に送る
-            "temperature": config.temperature,
+            "max_tokens": max_tokens,
             "system": system,
             "messages": user_messages,
         });
@@ -337,7 +355,7 @@ impl AnthropicClient {
             });
         }
 
-        parse_anthropic_response(&text, config.max_tokens)
+        parse_anthropic_response(&text, max_tokens)
     }
 }
 
@@ -346,6 +364,12 @@ fn parse_anthropic_response(text: &str, max_tokens: u32) -> Result<String, LlmEr
     struct Resp {
         content: Vec<ContentBlock>,
         stop_reason: Option<String>,
+        // stop_reason が refusal のときだけ入る。その場合でも null のことがある
+        stop_details: Option<StopDetails>,
+    }
+    #[derive(Deserialize)]
+    struct StopDetails {
+        category: Option<String>,
     }
     #[derive(Deserialize)]
     struct ContentBlock {
@@ -356,6 +380,18 @@ fn parse_anthropic_response(text: &str, max_tokens: u32) -> Result<String, LlmEr
 
     let resp: Resp = serde_json::from_str(text)
         .map_err(|e| LlmError::Parse(format!("{}: {}", e, preview_truncated(text, 500))))?;
+    // 安全性の分類器による拒否は HTTP 200 で返り、途中までの本文が付くこともある。
+    // そのまま返すと、打ち切られた文章を正常な要約や回答として扱ってしまう
+    if resp.stop_reason.as_deref() == Some("refusal") {
+        let category = resp
+            .stop_details
+            .and_then(|d| d.category)
+            .unwrap_or_else(|| "unspecified".to_owned());
+        return Err(LlmError::Parse(format!(
+            "model refused (category: {})",
+            preview(&category)
+        )));
+    }
     let truncated = resp.stop_reason.as_deref() == Some("max_tokens");
     let mut acc: Option<String> = None;
     for block in resp.content {
@@ -655,8 +691,9 @@ mod tests {
         assert!(!message.contains('\u{1b}'));
     }
 
+    /// 現行の Claude が拒否する temperature を送らず、思考の分を max_tokens に上乗せすること
     #[tokio::test]
-    async fn anthropic_sends_temperature() {
+    async fn anthropic_omits_temperature_and_reserves_thinking_tokens() {
         let (base, req) = mock_server(
             200,
             r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}"#,
@@ -668,8 +705,8 @@ mod tests {
             .unwrap();
         assert_eq!(out, "ok");
         let body = req.await.unwrap();
-        assert_eq!(body["temperature"], 0.0);
-        assert_eq!(body["max_tokens"], 4096);
+        assert!(body.get("temperature").is_none(), "{body}");
+        assert_eq!(body["max_tokens"], 4096 + ANTHROPIC_THINKING_ALLOWANCE);
         assert_eq!(body["system"], "sys");
     }
 
@@ -689,7 +726,8 @@ mod tests {
                 max_tokens,
                 partial,
             } => {
-                assert_eq!(max_tokens, 1024);
+                // 利用者に見せる値は、実際に送った上限と一致させる
+                assert_eq!(max_tokens, 1024 + ANTHROPIC_THINKING_ALLOWANCE);
                 assert_eq!(partial, "{\"a\": ");
             }
             other => panic!("expected Truncated, got {other:?}"),
@@ -898,6 +936,52 @@ mod tests {
         assert_eq!(out, "ab");
     }
 
+    /// 現行モデルは本文の前に thinking ブロックを返す（既定では中身が空）
+    #[test]
+    fn parse_anthropic_skips_thinking_blocks() {
+        let out = parse_anthropic_response(
+            r#"{"content":[{"type":"thinking","thinking":"","signature":"s"},{"type":"text","text":"a"}],"stop_reason":"end_turn","stop_details":null}"#,
+            1024,
+        )
+        .unwrap();
+        assert_eq!(out, "a");
+    }
+
+    /// 思考だけで上限を使い切った応答は、本文なしの Truncated になる
+    #[test]
+    fn parse_anthropic_thinking_only_max_tokens_is_truncated_with_empty_partial() {
+        let err = parse_anthropic_response(
+            r#"{"content":[{"type":"thinking","thinking":"","signature":"s"}],"stop_reason":"max_tokens"}"#,
+            1024,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, LlmError::Truncated { partial, .. } if partial.is_empty()),
+            "{err:?}"
+        );
+    }
+
+    /// 拒否は HTTP 200 で返る。途中までの本文があっても成功として返さない
+    #[test]
+    fn parse_anthropic_refusal_is_an_error_even_with_partial_text() {
+        for (json, expected) in [
+            (
+                r#"{"content":[],"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber"}}"#,
+                "cyber",
+            ),
+            (
+                r#"{"content":[{"type":"text","text":"half"}],"stop_reason":"refusal","stop_details":null}"#,
+                "unspecified",
+            ),
+        ] {
+            let err = parse_anthropic_response(json, 1024)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("refused"), "{err}");
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
     #[test]
     fn from_vars_treats_blank_values_as_unset() {
         assert!(matches!(
@@ -910,7 +994,7 @@ mod tests {
         ));
         let p = provider_from(&[("ANTHROPIC_API_KEY", "k"), ("ANTHROPIC_MODEL", "  ")]).unwrap();
         match p {
-            LlmProvider::Anthropic(c) => assert_eq!(c.model, "claude-sonnet-4-5"),
+            LlmProvider::Anthropic(c) => assert_eq!(c.model, DEFAULT_ANTHROPIC_MODEL),
             _ => panic!("expected Anthropic"),
         }
     }
