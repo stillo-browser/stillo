@@ -215,69 +215,41 @@ mod tests {
         s.parse().unwrap()
     }
 
+    /// 判定表から `kind`（blocked / allowed）の IP と理由を取り出す。
+    ///
+    /// 同じ規則を playwright-daemon/url_guard.js にも実装しているため、片方だけに範囲を足す
+    /// 食い違いを検出できるよう、両方のテストが同じ判定表を読む。
+    fn shared_cases(kind: &str) -> Vec<(String, String)> {
+        let table: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/ip_guard_cases.json")).unwrap();
+        let cases: Vec<_> = table[kind]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|group| {
+                let reason = group["reason"].as_str().unwrap().to_owned();
+                group["ips"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(move |v| (v.as_str().unwrap().to_owned(), reason.clone()))
+            })
+            .collect();
+        assert!(!cases.is_empty(), "no {kind} cases");
+        cases
+    }
+
     #[test]
     fn blocks_private_and_local_ranges() {
-        for s in [
-            "127.0.0.1",
-            "127.1.2.3",
-            "10.0.0.1",
-            "172.16.0.1",
-            "172.31.255.255",
-            "192.168.1.1",
-            "169.254.169.254",
-            "0.0.0.0",
-            "0.1.2.3",
-            "100.64.0.1",
-            "255.255.255.255",
-            "::1",
-            "::",
-            "fe80::1",
-            "febf::1",
-            "fc00::1",
-            "fd12:3456::1",
-            "::ffff:127.0.0.1",
-            "::ffff:10.0.0.1",
-            "::ffff:169.254.169.254",
-            "::127.0.0.1",
-            "224.0.0.1",
-            "239.255.255.250",
-            "240.0.0.1",
-            // 192.0.0.0/24・198.18.0.0/15
-            "192.0.0.1",
-            "198.18.0.1",
-            "198.19.255.255",
-            "ff02::1",
-            "64:ff9b::a9fe:a9fe",
-            "64:ff9b::7f00:1",
-            // ローカル用 NAT64 (64:ff9b:1::/48)
-            "64:ff9b:1::1",
-            // 6to4 の埋め込み IPv4 が loopback / private
-            "2002:7f00:1::1",
-            "2002:c0a8:101::1",
-        ] {
-            assert!(is_blocked_ip(ip(s)), "{s} should be blocked");
+        for (s, reason) in shared_cases("blocked") {
+            assert!(is_blocked_ip(ip(&s)), "{s} should be blocked: {reason}");
         }
     }
 
     #[test]
     fn allows_public_addresses() {
-        for s in [
-            "8.8.8.8",
-            "93.184.216.34",
-            "172.32.0.1",
-            "100.128.0.1",
-            // NAT64 経由の公開 IPv4（8.8.8.8）は許可する
-            "64:ff9b::808:808",
-            "2606:4700::1111",
-            "::ffff:8.8.8.8",
-            "fec0::1",
-            // 6to4 の埋め込み IPv4 が公開アドレスなら許可
-            "2002:808:808::1",
-            // 198.18/15 の外側
-            "198.20.0.1",
-            "192.0.1.1",
-        ] {
-            assert!(!is_blocked_ip(ip(s)), "{s} should be allowed");
+        for (s, reason) in shared_cases("allowed") {
+            assert!(!is_blocked_ip(ip(&s)), "{s} should be allowed: {reason}");
         }
     }
 

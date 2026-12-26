@@ -12,6 +12,13 @@ const CDP_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(feature = "cdp")]
 const LOAD_WAIT: Duration = Duration::from_secs(15);
 
+/// load 後にバックグラウンド JS の描画を待つ固定遅延。
+/// load イベントは fetch / XHR の完了を待たないため、直後に読むと API の応答で本文を描く SPA が
+/// 空のまま取れる。通信が止むまで待つ方式はポーリングするページで終わらないので、
+/// playwright-daemon の POST_LOAD_DELAY_MS と同じ固定時間にする
+#[cfg(feature = "cdp")]
+const POST_LOAD_DELAY: Duration = Duration::from_secs(1);
+
 /// /json/version / /json/new / /json/close 用の HTTP クライアント
 fn cdp_http_client() -> reqwest::Client {
     reqwest::Client::builder()
@@ -269,6 +276,42 @@ where
         .map_err(|e| FetchError::DelegationFailed(format!("CDP {} failed: {}", method, e)))
 }
 
+/// load 後の描画を `delay` だけ待つ。
+///
+/// 単なる sleep にすると、load 後に始まった fetch / XHR が `Fetch` 傍受で止まったままになり、
+/// 待っても描画が進まない。待つ間もイベントを読み、要求を検査して継続させる。
+#[cfg(feature = "cdp")]
+async fn wait_for_late_rendering<S>(
+    ws: &mut tokio_tungstenite::WebSocketStream<S>,
+    gate: &mut RequestGate,
+    delay: Duration,
+) -> Result<(), FetchError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let deadline = tokio::time::Instant::now() + delay;
+    // timeout_at は受信済みのメッセージを期限より優先するため、イベントが途切れないページでも
+    // 終わるよう、期限は毎回自分でも確かめる
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Some(msg)) = tokio::time::timeout_at(deadline, ws.next()).await else {
+            break;
+        };
+        let Ok(Message::Text(text)) = msg else {
+            continue;
+        };
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        if event["method"].as_str() == Some("Fetch.requestPaused") {
+            settle_paused_request(ws, gate, &event).await?;
+        }
+    }
+    Ok(())
+}
+
 /// タブの WebSocket に接続してナビゲーションし、描画後の HTML と最終 URL を取得する。
 ///
 /// `guard` が `Enforce` のときは、ナビゲーション前後に宛先を検査する。Chrome 側の名前解決は
@@ -392,7 +435,10 @@ async fn fetch_in_tab(
             "CDP: no response to Page.navigate within timeout".into(),
         ));
     }
-    if !loaded {
+    if loaded {
+        wait_for_late_rendering(&mut ws, &mut gate, POST_LOAD_DELAY).await?;
+    } else {
+        // LOAD_WAIT を使い切っているので、これ以上は待たずに今の DOM を読む
         tracing::warn!("CDP: page load event not received within timeout");
     }
 
@@ -597,6 +643,66 @@ mod tests {
         assert!(!enforce.should_block("https://8.8.8.8/").await);
         assert!(!enforce.should_block("data:image/png;base64,AAAA").await);
         assert!(enforce.should_block("garbage").await);
+    }
+
+    /// load 後の待ち時間に届いた要求が、検査を経て継続・中断されること。
+    /// 応答を返さないと、ブラウザ側の fetch が止まったまま待ち時間だけが過ぎる
+    #[tokio::test]
+    async fn late_requests_are_settled_while_waiting_for_rendering() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{protocol::Role, Message};
+        use tokio_tungstenite::WebSocketStream;
+
+        let (client_io, chrome_io) = tokio::io::duplex(64 * 1024);
+        let mut client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let mut chrome = WebSocketStream::from_raw_socket(chrome_io, Role::Server, None).await;
+
+        // load の少し後に、公開アドレスと内部アドレスへの要求を 1 件ずつ出すページを模す
+        let page = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut replies = Vec::new();
+            for (id, url) in [
+                ("public", "https://8.8.8.8/api"),
+                ("private", "http://169.254.169.254/latest/"),
+            ] {
+                let event = serde_json::json!({
+                    "method": "Fetch.requestPaused",
+                    "params": { "requestId": id, "request": { "url": url } }
+                });
+                chrome
+                    .send(Message::Text(event.to_string().into()))
+                    .await
+                    .unwrap();
+                let reply = chrome.next().await.unwrap().unwrap();
+                let reply: serde_json::Value =
+                    serde_json::from_str(reply.to_text().unwrap()).unwrap();
+                replies.push((
+                    reply["params"]["requestId"].as_str().unwrap().to_owned(),
+                    reply["method"].as_str().unwrap().to_owned(),
+                ));
+            }
+            // 接続を保ち、切断ではなく期限で待ちが終わることも確かめる
+            (replies, chrome)
+        });
+
+        let delay = Duration::from_millis(500);
+        let started = std::time::Instant::now();
+        wait_for_late_rendering(&mut client, &mut RequestGate::new(true), delay)
+            .await
+            .unwrap();
+        assert!(started.elapsed() >= delay);
+
+        let (replies, _chrome) = tokio::time::timeout(Duration::from_secs(5), page)
+            .await
+            .expect("要求に応答が返っていません")
+            .unwrap();
+        assert_eq!(
+            replies,
+            [
+                ("public".to_owned(), "Fetch.continueRequest".to_owned()),
+                ("private".to_owned(), "Fetch.failRequest".to_owned()),
+            ]
+        );
     }
 }
 

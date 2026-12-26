@@ -4,12 +4,6 @@
 
 - [ ] [IMPROVE] ソーシャル共有ウィジェットの除外（低優先度） <!-- 2026-05-15 -->
 
-- [ ] [IMPROVE] 大型ニュースサイトの出力サイズ制限 <!-- 2026-05-16 -->
-  - `https://www.npr.org/sections/news/` で 60KB の出力が返った（通常の 3〜5 倍）
-  - ニュース系インデックスページでは記事リストが大量に展開されるため
-  - 対策案: (A) 出力上限 (max_chars) パラメータを MCP ツールに追加 / (B) `read_links` で見出し+URLのみ先に取得してから個別記事を fetch する推奨フローをドキュメント化
-  - File: `crates/stillo-mcp/src/tools.rs` または `crates/core/src/markdown.rs`
-
 - [ ] [BUG] Al Jazeera `/tag/` URL → 404 <!-- 2026-05-16 -->
   - `https://www.aljazeera.com/tag/iran/` が 404 で返る
   - `/news/` (`https://www.aljazeera.com/news/`) は正常に取得可能
