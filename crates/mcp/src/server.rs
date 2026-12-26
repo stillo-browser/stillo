@@ -127,6 +127,10 @@ impl McpServer {
                              Private and loopback addresses are rejected unless STILLO_ALLOW_PRIVATE_NETWORK=1 is set on the server.",
                             tools::read_links::DEFAULT_LIMIT
                         ),
+                        "annotations": {
+                            "readOnlyHint": true,
+                            "openWorldHint": true
+                        },
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -173,6 +177,10 @@ impl McpServer {
                             "Search the web through the configured backend chain (SearXNG when SEARXNG_URL is set, then Brave when BRAVE_API_KEY is set, then DuckDuckGo as the last resort) and return results with title, URL, and snippet. Use format='links' for structured JSON suitable for follow-up fetch_url calls. At most {} results are returned. If every backend is blocked, the call fails with the reason and the env vars that would add a better backend.",
                             tools::search::MAX_RESULTS
                         ),
+                        "annotations": {
+                            "readOnlyHint": true,
+                            "openWorldHint": true
+                        },
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -496,8 +504,13 @@ mod tests {
         let tools = resp["result"]["tools"].as_array().unwrap();
         let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap().clone();
         let fetch = tool("fetch_url");
-        assert_eq!(fetch["annotations"]["readOnlyHint"], true);
-        assert_eq!(fetch["annotations"]["openWorldHint"], true);
+        // 取得と検索だけのツール。ヒントがないと、クライアントは仕様の既定値に従い
+        // 「破壊的な変更をしうるツール」として扱う
+        for name in ["fetch_url", "read_links", "search_web"] {
+            let tool = tool(name);
+            assert_eq!(tool["annotations"]["readOnlyHint"], true, "{name}");
+            assert_eq!(tool["annotations"]["openWorldHint"], true, "{name}");
+        }
         assert!(!fetch["description"]
             .as_str()
             .unwrap()
