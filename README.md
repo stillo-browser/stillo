@@ -120,6 +120,8 @@ google-chrome --remote-debugging-port=9222 --headless
 stillo dump https://your-spa-app.example.com
 ```
 
+API の応答を受けてから本文を描く SPA のために、load イベントの後さらに 1 秒待ってから HTML を読みます。
+
 ### Jina Reader を使う場合
 
 ```bash
