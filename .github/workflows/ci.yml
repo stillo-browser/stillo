@@ -10,6 +10,17 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  # url_guard.js は Node 標準モジュールだけに依存するため、npm install なしでランナー同梱の node で回せる
+  daemon:
+    name: Playwright daemon tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Test url_guard
+        working-directory: playwright-daemon
+        run: node --test
+
   test:
     name: Test & Clippy
     runs-on: ubuntu-latest

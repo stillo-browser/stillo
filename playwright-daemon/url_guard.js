@@ -3,6 +3,7 @@
  *
  * playwright 本体に依存しないので、`node --test` で単体検証できる。
  * 判定規則は crates/fetcher/src/net_guard.rs の `is_blocked_ip` に合わせている。
+ * 食い違いを防ぐため、両方のテストが crates/fetcher/tests/fixtures/ip_guard_cases.json を読む。
  *
  * ここで扱えるのはリテラルのホスト（IP 表記・localhost）だけで、名前解決の結果は見られない。
  * ホスト名を使った DNS リバインディングは stillo 側の事前・事後検査（net_guard::check_target）と
@@ -85,6 +86,8 @@ function isBlockedIPv6(host) {
   if (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every((x) => x === 0)) {
     return isBlockedIPv4(embedded);
   }
+  // 64:ff9b:1::/48（ローカル用 NAT64、RFC 8215）。埋め込み位置が運用ごとに違うため範囲ごと拒否する
+  if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 1) return true;
   // 2002::/16（6to4）。埋め込まれた IPv4 が g[1], g[2]
   if (g[0] === 0x2002) {
     return isBlockedIPv4([g[1] >> 8, g[1] & 0xff, g[2] >> 8, g[2] & 0xff]);

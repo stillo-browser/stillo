@@ -68,6 +68,23 @@ img.addEventListener('error', () => {
 </script>
 </body></html>"#;
 
+/// load の後に API を呼び、その応答で本文を描くページ（React / Vue の SPA でよくある形）。
+/// load イベントは fetch の完了を待たないため、load 直後に DOM を読むと "Loading..." しか取れない。
+const LATE_BODY: &str = r#"<!DOCTYPE html>
+<html><head><title>Late Test</title></head>
+<body>
+<div id="app">Loading...</div>
+<script>
+window.addEventListener('load', async () => {
+  const res = await fetch('/late-data');
+  document.getElementById('app').textContent = await res.text();
+});
+</script>
+</body></html>"#;
+
+/// `/late-data` が応答するまでの遅延。cdp.rs の load 後の待ち時間（1 秒）より十分短くする
+const LATE_DATA_DELAY: Duration = Duration::from_millis(300);
+
 /// 上限（10MiB）を超える DOM を JS で組み立てるページ。本文サイズの打ち切りを検証する。
 const HUGE_BODY: &str = r#"<!DOCTYPE html>
 <html><head><title>Huge</title></head>
@@ -93,7 +110,8 @@ const PIXEL_PNG: &[u8] = &[
 /// テスト用 HTTP サーバーを起動し、ポートを返す。
 ///
 /// `/redirect` は `/final` への 302、`/subresource` は画像を読み込むページ、
-/// `/huge` は 10MiB 超の DOM を作るページ、`/pixel.png` は画像本体。
+/// `/huge` は 10MiB 超の DOM を作るページ、`/pixel.png` は画像本体、
+/// `/late` は load 後に `/late-data`（遅れて応答する API）を読んで描画するページ。
 /// それ以外は SPA ページを返す。SPA ページは初期状態で "Loading..." を表示し、
 /// DOMContentLoaded 後に JS で "Hello from JavaScript!" へ書き換える。
 async fn start_spa_test_server() -> u16 {
@@ -119,9 +137,20 @@ async fn start_spa_test_server() -> u16 {
                     .into_bytes();
                     r.extend_from_slice(PIXEL_PNG);
                     r
+                } else if request.starts_with("GET /late-data ") {
+                    tokio::time::sleep(LATE_DATA_DELAY).await;
+                    let body = "rendered after load";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .into_bytes()
                 } else {
                     let body = if request.starts_with("GET /subresource ") {
                         SUBRESOURCE_BODY
+                    } else if request.starts_with("GET /late ") {
+                        LATE_BODY
                     } else if request.starts_with("GET /huge ") {
                         HUGE_BODY
                     } else {
@@ -495,4 +524,35 @@ async fn test_cdp_rejects_body_over_limit() {
         }
         other => panic!("expected BodyTooLarge, got {other:?}"),
     }
+}
+
+/// load の後に API の応答で描画される本文を取得できること。
+///
+/// load 直後に DOM を読む実装では "Loading..." のまま返る。
+#[tokio::test]
+async fn test_cdp_waits_for_content_rendered_after_load() {
+    let Some(binary) = find_chrome_binary() else {
+        eprintln!("Chrome/Chromiumバイナリが見つかりません。このテストをスキップします。");
+        return;
+    };
+
+    let port = free_port().await;
+    let user_data_dir = unique_user_data_dir("late");
+    let _chrome = start_headless_chrome(port, &user_data_dir, binary).await;
+
+    let server_port = start_spa_test_server().await;
+    let url = format!("http://127.0.0.1:{server_port}/late")
+        .parse()
+        .unwrap();
+
+    let result = stillo_fetcher::spa::cdp::fetch_via_cdp(port, &url, DerivedGuard::Allow).await;
+    let _ = std::fs::remove_dir_all(&user_data_dir);
+
+    let raw = result.expect("fetch_via_cdp が失敗しました");
+    let html = String::from_utf8_lossy(&raw.bytes);
+    assert!(
+        html.contains("rendered after load"),
+        "load 後に描画された本文が含まれていません。HTML:\n{}",
+        &html[..html.len().min(500)]
+    );
 }
