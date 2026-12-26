@@ -26,25 +26,32 @@ test('parseTargetUrl は欠落・非文字列・不正 URL を拒否する', () 
   }
 });
 
-test('isBlockedHost は内部アドレスを判定する', () => {
-  const blocked = [
-    'localhost', 'LOCALHOST', 'foo.localhost', 'localhost.',
-    '127.0.0.1', '127.255.0.1', '0.0.0.0', '0.1.2.3', '10.0.0.1',
-    '172.16.0.1', '172.31.255.255', '192.168.1.1', '169.254.169.254',
-    '100.64.0.1', '100.127.255.255', '192.0.0.8', '198.18.0.1', '224.0.0.1', '255.255.255.255',
-    '[::1]', '[::]', '[fe80::1]', '[fd00::1]', '[fc00::1]', '[ff02::1]',
-    '[::ffff:7f00:1]', '[::ffff:a00:1]', '[64:ff9b::7f00:1]', '[2002:7f00:1::]',
-  ];
-  for (const host of blocked) assert.equal(isBlockedHost(host), true, host);
-});
+// net_guard.rs の単体テストと同じ判定表。片方だけに範囲を足す食い違いを検出する
+const ipCases = require('../crates/fetcher/tests/fixtures/ip_guard_cases.json');
 
-test('isBlockedHost は公開アドレスとホスト名を通す', () => {
-  const open = [
-    'example.com', '8.8.8.8', '1.1.1.1', '172.15.0.1', '172.32.0.1', '100.63.0.1', '100.128.0.1',
-    '198.17.0.1', '198.20.0.1', '192.0.1.1', '223.255.255.255',
-    '[2606:4700:4700::1111]', '[::ffff:808:808]', '[64:ff9b::808:808]',
-  ];
-  for (const host of open) assert.equal(isBlockedHost(host), false, host);
+/** 判定表の IP を、ブラウザが渡してくる `URL#hostname`（IPv6 は角括弧付きの正規形）に直す */
+const toHostname = (ip) => new URL(ip.includes(':') ? `http://[${ip}]/` : `http://${ip}/`).hostname;
+
+for (const [kind, expected] of [['blocked', true], ['allowed', false]]) {
+  test(`共有の判定表の ${kind} を net_guard.rs と同じに判定する`, () => {
+    assert.ok(ipCases[kind].length > 0);
+    for (const { reason, ips } of ipCases[kind]) {
+      for (const ip of ips) {
+        assert.equal(isBlockedHost(toHostname(ip)), expected, `${ip}: ${reason}`);
+        // DNS の解決結果は角括弧なし・正規化前の表記で届く
+        assert.equal(anyBlockedAddress([ip]), expected, `${ip}: ${reason}`);
+      }
+    }
+  });
+}
+
+test('isBlockedHost は localhost 系の名前を止め、ほかのホスト名は通す', () => {
+  for (const host of ['localhost', 'LOCALHOST', 'foo.localhost', 'localhost.']) {
+    assert.equal(isBlockedHost(host), true, host);
+  }
+  for (const host of ['example.com', 'localhost.example.com']) {
+    assert.equal(isBlockedHost(host), false, host);
+  }
 });
 
 test('URL の正規化後の IP 表記（10進・16進・8進）も内部アドレスとして判定される', () => {
