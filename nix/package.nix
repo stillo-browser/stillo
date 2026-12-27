@@ -24,6 +24,9 @@ let
       ../Cargo.lock
       ../crates
       ../README.md
+      # 各クレートの LICENSE-* はルートのファイルへのシンボリックリンクなので、実体も含める
+      ../LICENSE-APACHE
+      ../LICENSE-MIT
     ];
   };
 in
