@@ -268,7 +268,7 @@ RUST_LOG=debug stillo dump https://example.com
 
 タグ push をトリガーに GitHub Actions（`.github/workflows/publish.yml`）が自動で起動し、以下を行います。
 
-- `cargo test --workspace` でテスト
+- CI と同じ手順でテスト（Chrome を使う統合テストは 1 件ずつ実行）
 - 6クレートを依存順に crates.io へ publish
 - GitHub Release を自動作成
 
