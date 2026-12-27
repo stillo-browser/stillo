@@ -49,8 +49,19 @@ jobs:
           fi
           echo "Version verified: $cargo_version"
 
+      # ci.yml のテスト手順と同じ分け方にする。CLI が fetcher の cdp feature を有効にしているため、
+      # --workspace で一括実行すると CDP 統合テストが headless Chrome を並列に起動して不安定になり、
+      # 公開が止まりうる。ci.yml のテスト手順を変えるときはここも合わせる
       - name: Run tests
-        run: cargo test --workspace
+        run: cargo test --workspace --exclude stillo-fetcher
+
+      - name: Test fetcher (default features)
+        run: cargo test -p stillo-fetcher
+
+      - name: Test with cdp feature
+        run: |
+          cargo test -p stillo-fetcher --features cdp --lib
+          cargo test -p stillo-fetcher --features cdp --test cdp_integration -- --test-threads=1
 
       # crates.io のインデックス反映を待ちながら依存順に publish する。
       # 各クレートが登録されるまで最大 60 秒ポーリングする。
