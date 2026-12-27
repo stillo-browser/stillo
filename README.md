@@ -276,3 +276,7 @@ RUST_LOG=debug stillo dump https://example.com
 
 - リポジトリの Settings → Secrets → `CARGO_REGISTRY_TOKEN` に crates.io の API トークンを登録しておくこと
 - 全クレートのオーナーに登録済みのアカウントのトークンを使用すること（`cargo owner --add <user> <crate>` で追加）
+
+## ライセンス
+
+[MIT License](LICENSE-MIT) と [Apache License 2.0](LICENSE-APACHE) のデュアルライセンスです。利用者はどちらかを選べます。
